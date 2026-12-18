@@ -1,6 +1,6 @@
 # Misto · 奇点俱乐部
 
-> **基于 [AstroIM](https://github.com/AstroTalk2026)（`@astro/sdk`）开发的现代轻兴趣社群 Web 客户端。**
+> **基于 [AstroIM](https://github.com/astro-im)（[`astroim-sdk`](https://github.com/astro-im/astroim-sdk)）开发的现代轻兴趣社群 Web 客户端。**
 > 少爬楼，多同频，聚焦 **社群频道 × 干货沉淀 × 实时语音房 × 1 对 1 私聊**。
 
 - **在线 Demo 体验**：[https://misto.astro.codepixel.top/](https://misto.astro.codepixel.top/)（桌面端与移动端浏览器均可直接体验）
