@@ -14,6 +14,7 @@ import {
   Users,
 } from "lucide-react";
 import type { Community, InviteValidateResult } from "@astro/sdk/browser";
+import { AmbientBackdrop } from "@/shared/ui/AmbientBackdrop";
 import { Button } from "@/shared/ui/Button";
 import { MistoAvatar } from "@/shared/ui/MistoAvatar";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
@@ -190,19 +191,9 @@ function InvitePageContent() {
 
   return (
     <div className="relative flex h-dvh w-full items-center justify-center overflow-x-hidden overflow-y-auto bg-[var(--e-bg)] px-4 py-8 text-[var(--e-ink)]">
-      {/* 晨雾双柔光晕 */}
-      <div className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div
-          className="absolute -top-24 right-8 h-[540px] w-[540px] rounded-full opacity-90 blur-2xl"
-          style={{ background: "var(--e-aura-1)" }}
-        />
-        <div
-          className="absolute -bottom-28 left-1/5 h-[480px] w-[480px] rounded-full opacity-85 blur-2xl"
-          style={{ background: "var(--e-aura-2)" }}
-        />
-      </div>
+      <AmbientBackdrop mode="fixed" />
 
-      <div className="relative z-10 w-full max-w-[460px] rounded-[24px] border border-[var(--e-border)] bg-[var(--e-glass)] p-5 sm:p-7 backdrop-blur-xl shadow-[var(--e-shadow)]">
+      <div className="relative z-10 w-full max-w-[460px] rounded-[24px] border border-[var(--e-border)] bg-[var(--e-glass)] p-5 sm:p-7 backdrop-blur-2xl shadow-[var(--e-shadow)]">
         {/* 顶部品牌条 */}
         <div className="mb-5 flex items-center justify-between">
           <Link href="/" className="flex items-center gap-2">

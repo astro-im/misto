@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  CornerUpLeft,
   Download,
   Flag,
   Image as ImageIcon,
@@ -46,6 +47,13 @@ import {
 import { useMistoT } from "@/shared/i18n/messages";
 import { MISTO_SOUNDS, playMistoSound, type MistoSoundId } from "@/shared/lib/sound";
 import { BACK_PRIORITY, useBackLayer } from "@/shared/lib/backNavigation";
+import {
+  findQuotedTargetMessage,
+  formatReplyQuoteLabel,
+  REPLY_CONV_TYPE_SINGLE,
+  scrollChildIntoContainerCenter,
+  type ReplyTargetDraft,
+} from "@/shared/lib/messageReply";
 import { useConversationDraft } from "@/shared/lib/useConversationDraft";
 import { markSelfMessageId, markSelfMessageSent } from "@/shared/lib/selfSendGuard";
 import { formatSystemNotification } from "@/shared/lib/formatSystemNotification";
@@ -88,6 +96,8 @@ import {
   formatShortTime,
   getDateKey,
   resolveChatAttachmentSeq,
+  resolveUserProfiles,
+  syncCommunityMembersAndOnline,
 } from "@/adapters/sdk/mistoSdkSync";
 import {
   compareDmMessages,
@@ -109,6 +119,7 @@ import {
   blockedUsersAtom,
   channelsAtom,
   coldStartModeAtom,
+  cosmosListAtom,
   cosmosMembersAtom,
   dmPeersAtom,
   friendRequestsAtom,
@@ -147,6 +158,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
   const [peers, setPeers] = useAtom(dmPeersAtom);
   const [friendRequests, setFriendRequests] = useAtom(friendRequestsAtom);
   const [joinRequests, setJoinRequests] = useAtom(joinRequestsAtom);
+  const setCosmosList = useSetAtom(cosmosListAtom);
   const setMembers = useSetAtom(cosmosMembersAtom);
   const [blockedUsers, setBlockedUsers] = useAtom(blockedUsersAtom);
   const [profile, setProfile] = useAtom(profileInfoAtom);
@@ -184,6 +196,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
     loaded: false,
     allowPrivateChat: true,
     allowAddFriend: true,
+    showOnlineStatus: true,
   });
   // 全局“谁可以给我发消息”才是非好友私信的最终闸门；社群开关只能进一步收紧
   const [whoCanMessage, setWhoCanMessage] = useState<"friends" | "everyone">("friends");
@@ -268,6 +281,35 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
   const [deletingFriend, setDeletingFriend] = useState(false);
   const dmScrollRef = useRef<HTMLDivElement | null>(null);
   const localDmImageUrlsRef = useRef<Map<string, string>>(new Map());
+  const [dmReplyTargets, setDmReplyTargets] = useState<Record<string, ReplyTargetDraft | null>>({});
+  const dmReplyTarget = activePeerId ? dmReplyTargets[activePeerId] ?? null : null;
+  const setDmReplyTarget = (next: ReplyTargetDraft | null) => {
+    if (!activePeerId) return;
+    setDmReplyTargets((prev) => {
+      if ((prev[activePeerId] ?? null) === next) return prev;
+      const updated = { ...prev };
+      if (next) updated[activePeerId] = next;
+      else delete updated[activePeerId];
+      return updated;
+    });
+  };
+  const [highlightedDmMsgId, setHighlightedDmMsgId] = useState<string | null>(null);
+  const dmHighlightTimerRef = useRef<number | null>(null);
+  const dmJumpAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    dmJumpAbortRef.current?.abort();
+    setHighlightedDmMsgId(null);
+  }, [activePeerId, drawer]);
+
+  useEffect(() => {
+    return () => {
+      dmJumpAbortRef.current?.abort();
+      if (dmHighlightTimerRef.current !== null) {
+        window.clearTimeout(dmHighlightTimerRef.current);
+      }
+    };
+  }, []);
 
   const canApproveJoin = hasPermission(persona, "approve_join", roles);
   const isMessagesTab = drawer === "messages";
@@ -589,6 +631,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
           loaded: true,
           allowPrivateChat: res.allowPrivateChat ?? true,
           allowAddFriend: res.allowAddFriend ?? true,
+          showOnlineStatus: res.showOnlineStatus ?? true,
         });
       })
       .catch(() => {
@@ -677,16 +720,157 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
     }
   }
 
-  async function sendDm(retryMsgId?: string, retryText?: string) {
+  const flashAndScrollToDmMsg = (targetId: string) => {
+    dmStickToBottomUntilRef.current = 0;
+    skipDmAutoScrollRef.current = true;
+    const locateNode = () => {
+      const container = dmScrollRef.current;
+      if (!container) return null;
+      return (
+        Array.from(container.querySelectorAll<HTMLElement>("[data-dm-msg-id]")).find(
+          (el) => el.dataset.dmMsgId === targetId || el.dataset.dmServerMsgId === targetId,
+        ) ?? null
+      );
+    };
+    window.requestAnimationFrame(() => {
+      const el = locateNode();
+      if (el) {
+        scrollChildIntoContainerCenter(dmScrollRef.current, el);
+      } else {
+        window.requestAnimationFrame(() => {
+          scrollChildIntoContainerCenter(dmScrollRef.current, locateNode());
+        });
+      }
+      setHighlightedDmMsgId(targetId);
+      if (dmHighlightTimerRef.current !== null) {
+        window.clearTimeout(dmHighlightTimerRef.current);
+      }
+      dmHighlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedDmMsgId((prev) => (prev === targetId ? null : prev));
+        dmHighlightTimerRef.current = null;
+      }, 2200);
+    });
+  };
+
+  async function jumpToDmMessage(options: {
+    replyToId?: string;
+    quote?: string | null;
+    fromIndex?: number;
+  }) {
+    if (!activePeer) return;
+    const myDisplayName = user?.nickname || profile.name || "我";
+    const decorateWithAuthor = (list: typeof activePeer.msgs) =>
+      list.map((item) => ({
+        ...item,
+        author: item.from === "me" ? myDisplayName : activePeer.name,
+      }));
+
+    const directHit = findQuotedTargetMessage(decorateWithAuthor(activePeer.msgs), options);
+    if (directHit) {
+      flashAndScrollToDmMsg(directHit.id);
+      return;
+    }
+
+    const targetId = options.replyToId?.trim();
+    if (!client || !user || !activePeer.conversationId || (!targetId && !options.quote?.trim())) {
+      setToast("未找到被引用的原消息");
+      return;
+    }
+
+    dmJumpAbortRef.current?.abort();
+    const controller = new AbortController();
+    dmJumpAbortRef.current = controller;
+
+    let workingList = activePeer.msgs;
+    let canLoadMore = dmHasMore[activePeer.id] ?? true;
+
+    for (let step = 0; step < 6 && canLoadMore && !controller.signal.aborted; step += 1) {
+      const seqs = workingList
+        .map((m) => m.seq)
+        .filter((s): s is number => typeof s === "number" && s > 0);
+      const oldestSeq = seqs.length > 0 ? Math.min(...seqs) : 0;
+      if (oldestSeq <= 1) {
+        canLoadMore = false;
+        setDmHasMore((prev) => ({ ...prev, [activePeer.id]: false }));
+        break;
+      }
+
+      try {
+        const older = await client.loadOlder(activePeer.conversationId, oldestSeq, 30);
+        if (controller.signal.aborted) return;
+        const mapped = (older.messages ?? []).map((m) =>
+          dmMessageFromRow(toDmHistoryRow(m), user.userId, locale),
+        );
+        canLoadMore = Boolean(older.hasMore && mapped.length > 0);
+        setDmHasMore((prev) => ({ ...prev, [activePeer.id]: canLoadMore }));
+        if (mapped.length === 0) break;
+
+        const existingIds = new Set(workingList.map((x) => x.id));
+        const uniqueOlder = mapped.filter((x) => !existingIds.has(x.id));
+        if (uniqueOlder.length === 0) break;
+
+        workingList = [...uniqueOlder, ...workingList];
+        dmStickToBottomUntilRef.current = 0;
+        skipDmAutoScrollRef.current = true;
+        setPeers((prev) =>
+          prev.map((p) => {
+            if (p.id !== activePeer.id) return p;
+            const prevIds = new Set(p.msgs.map((x) => x.id));
+            const toPrepend = uniqueOlder.filter((x) => !prevIds.has(x.id));
+            return toPrepend.length > 0 ? { ...p, msgs: [...toPrepend, ...p.msgs] } : p;
+          }),
+        );
+
+        const loadedHit = findQuotedTargetMessage(decorateWithAuthor(workingList), {
+          replyToId: targetId,
+          quote: options.quote,
+        });
+        if (loadedHit) {
+          flashAndScrollToDmMsg(loadedHit.id);
+          return;
+        }
+      } catch {
+        break;
+      }
+    }
+
+    if (!controller.signal.aborted) {
+      setToast("未找到被引用的原消息（可能已被删除或过于久远）");
+    }
+  }
+
+  async function sendDm(
+    retryMsgId?: string,
+    retryText?: string,
+    retryQuote?: string | null,
+    retryReplyToId?: string,
+  ) {
     if (!activePeer) return;
     const text = (retryText ?? dmDraft).trim();
     if (!text) return;
     const targetPeerId = activePeer.id;
     let convId = activePeer.conversationId;
+    const draftReply = retryMsgId ? null : dmReplyTarget;
+    const activeQuote = retryMsgId
+      ? (retryQuote ?? null)
+      : draftReply
+        ? formatReplyQuoteLabel(draftReply.author, draftReply.preview)
+        : null;
+    const activeReplyToId = retryMsgId
+      ? retryReplyToId
+      : draftReply?.serverMsgId || draftReply?.id;
+    const activeRefServerId = retryMsgId
+      ? retryReplyToId && !retryReplyToId.startsWith("dm_local_") && !retryReplyToId.startsWith("dm_")
+        ? retryReplyToId
+        : undefined
+      : draftReply?.serverMsgId;
+    const activeRefMsgType = draftReply?.messageType ?? 0;
+    const composedFallbackText = activeQuote ? `> ${activeQuote}\n${text}` : text;
     const localId = retryMsgId || `dm_local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
     if (!retryMsgId) {
       setDmDraft("");
+      setDmReplyTarget(null);
     }
 
     // 乐观插入发送中气泡（或重试时恢复为发送中）
@@ -705,6 +889,8 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                 sentAtMs: Date.now(),
                 from: "me" as const,
                 text,
+                ...(activeQuote ? { quote: activeQuote } : {}),
+                ...(activeReplyToId ? { replyToId: activeReplyToId } : {}),
                 time: "刚刚",
                 status: client ? ("sending" as const) : undefined,
               },
@@ -722,12 +908,30 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
 
     try {
       // @astro/sdk@1.1.5 已将 11033100 (code 310) 标为不可重试，收到即刻 reject 并透传真实错误码
-      const res = await client.message.sendTextMessage({
-        to: targetPeerId,
-        content: text,
-        conversationId: convId,
-        conversationType: 0 as never,
-      });
+      const res =
+        activeQuote && activeRefServerId
+          ? await client.message.reply({
+              to: targetPeerId,
+              conversationId: convId,
+              conversationType: REPLY_CONV_TYPE_SINGLE,
+              referenced: {
+                serverMsgId: activeRefServerId,
+                messageType: activeRefMsgType,
+                previewContent: activeQuote,
+              },
+              content: {
+                to: targetPeerId,
+                content: text,
+                conversationId: convId,
+                conversationType: REPLY_CONV_TYPE_SINGLE,
+              },
+            })
+          : await client.message.sendTextMessage({
+              to: targetPeerId,
+              content: composedFallbackText,
+              conversationId: convId,
+              conversationType: 0 as never,
+            });
       const serverMsgId = res.serverMsgId;
       convId = res.convId || convId;
       markSelfMessageSent(convId || targetPeerId);
@@ -744,6 +948,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                         ...m,
                         id: serverMsgId || localId,
                         serverMsgId,
+                        seq: res.conversationSeq ?? m.seq,
                         status: undefined,
                         errorText: undefined,
                       }
@@ -1083,7 +1288,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
           ...prev,
         ];
       });
-      // 刚同意成为好友，主动查一次真实在线状态（contact:presence 仅推后续变更）
+      // 刚同意成为好友，主动查一次真实在线状态（contact:presence 仅推后续变更），并补齐缺失昵称/头像
       if (client && req.requesterId) {
         void client.online
           .checkOnlineStatus(req.requesterId)
@@ -1095,6 +1300,31 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
             );
           })
           .catch(() => {});
+        if (!req.name?.trim() || req.name.trim() === peerId) {
+          void resolveUserProfiles(client, [req.requesterId])
+            .then((map) => {
+              const resolved = map.get(req.requesterId);
+              if (!resolved) return;
+              const liveNick =
+                resolved.nickname?.trim() && resolved.nickname.trim() !== peerId
+                  ? resolved.nickname.trim()
+                  : undefined;
+              if (!liveNick && !resolved.avatar) return;
+              setPeers((prev) =>
+                prev.map((p) => {
+                  if (p.id !== peerId) return p;
+                  const nextName = liveNick || p.name;
+                  return {
+                    ...p,
+                    name: nextName,
+                    avatar: Array.from(nextName.trim())[0] || p.avatar,
+                    avatarUrl: resolved.avatar || p.avatarUrl,
+                  };
+                }),
+              );
+            })
+            .catch(() => {});
+        }
       }
       if (activePeerId === peerId) {
         setActivePeerIsFriend(true);
@@ -1464,6 +1694,11 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                     const showDateDivider =
                       Boolean(curDateKey) &&
                       (!prevMsg || getDateKey(prevMsg.sentAtMs) !== curDateKey);
+                    const isDmHighlighted = Boolean(
+                      highlightedDmMsgId &&
+                        (highlightedDmMsgId === m.id ||
+                          (m.serverMsgId && highlightedDmMsgId === m.serverMsgId)),
+                    );
                     return (
                       <Fragment key={m.id}>
                         {showDateDivider && (
@@ -1476,7 +1711,11 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                           </div>
                         )}
                         <div
-                          className={`group flex items-end gap-2.5 ${isMe ? "flex-row-reverse" : "flex-row"}`}
+                          data-dm-msg-id={m.id}
+                          data-dm-server-msg-id={m.serverMsgId || ""}
+                          className={`group flex items-end gap-2.5 rounded-[14px] p-1 -mx-1 transition-colors duration-500 ${
+                            isMe ? "flex-row-reverse" : "flex-row"
+                          } ${isDmHighlighted ? "bg-[var(--e-active)] ring-1 ring-[var(--e-accent)]/40" : ""}`}
                         >
                         {!isMe && (
                           <span
@@ -1537,7 +1776,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                                   void sendDmImage(pendingImg.file, m.id);
                                   return;
                                 }
-                                void sendDm(m.id, m.text);
+                                void sendDm(m.id, m.text, m.quote, m.replyToId);
                               };
                               const reloadRemote = async (): Promise<string | null> => {
                                 if (!client || !activePeer.conversationId || !m.serverMsgId) {
@@ -1576,30 +1815,49 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                                 return null;
                               };
                               return (
-                                <div className="flex items-center gap-1.5">
-                                  <div className="overflow-hidden rounded-[12px] border border-[var(--e-border)] bg-[var(--e-surface)] p-1 shadow-[0_2px_10px_rgba(20,22,31,0.04)]">
-                                    <ChatImageBubble
-                                      src={downloadUrl}
-                                      localFallbackUrl={localFallback}
-                                      preferSdkDownload={isEncrypted}
-                                      alt={formatMessagePreview("[图片]", locale)}
-                                      sendStatus={m.status}
-                                      sendError={m.errorText}
-                                      onRetrySend={isMe ? retrySend : undefined}
-                                      onReloadRemote={reloadRemote}
-                                      reloadKey={m.seq ?? 0}
-                                      maxClassName="max-h-[240px] max-w-[220px]"
-                                      onImageLoad={() => {
-                                        const el = dmScrollRef.current;
-                                        if (!el || skipDmAutoScrollRef.current) return;
-                                        if (
-                                          Date.now() < dmStickToBottomUntilRef.current ||
-                                          el.scrollHeight - el.scrollTop - el.clientHeight < 480
-                                        ) {
-                                          el.scrollTop = el.scrollHeight;
-                                        }
-                                      }}
-                                    />
+                                <div className={`flex flex-col gap-1 ${isMe ? "items-end" : "items-start"}`}>
+                                  {m.quote && !m.recalled && (
+                                    <button
+                                      type="button"
+                                      title="点击定位到被引用消息"
+                                      onClick={() =>
+                                        void jumpToDmMessage({
+                                          replyToId: m.replyToId,
+                                          quote: m.quote,
+                                          fromIndex: idx,
+                                        })
+                                      }
+                                      className="inline-flex max-w-[228px] cursor-pointer items-center gap-1.5 rounded-[9px] border-l-2 border-[var(--e-accent)] bg-[var(--e-subtle)] px-2.5 py-1 text-left text-[11.5px] text-[var(--e-muted)] transition hover:bg-[var(--e-active)] hover:text-[var(--e-ink)]"
+                                    >
+                                      <CornerUpLeft className="h-3 w-3 shrink-0 text-[var(--e-accent)]" />
+                                      <span className="truncate">{m.quote}</span>
+                                    </button>
+                                  )}
+                                  <div className="flex items-center gap-1.5">
+                                    <div className="overflow-hidden rounded-[12px] border border-[var(--e-border)] bg-[var(--e-surface)] p-1 shadow-[0_2px_10px_rgba(20,22,31,0.04)]">
+                                      <ChatImageBubble
+                                        src={downloadUrl}
+                                        localFallbackUrl={localFallback}
+                                        preferSdkDownload={isEncrypted}
+                                        alt={formatMessagePreview("[图片]", locale)}
+                                        sendStatus={m.status}
+                                        sendError={m.errorText}
+                                        onRetrySend={isMe ? retrySend : undefined}
+                                        onReloadRemote={reloadRemote}
+                                        reloadKey={m.seq ?? 0}
+                                        maxClassName="max-h-[240px] max-w-[220px]"
+                                        onImageLoad={() => {
+                                          const el = dmScrollRef.current;
+                                          if (!el || skipDmAutoScrollRef.current) return;
+                                          if (
+                                            Date.now() < dmStickToBottomUntilRef.current ||
+                                            el.scrollHeight - el.scrollTop - el.clientHeight < 480
+                                          ) {
+                                            el.scrollTop = el.scrollHeight;
+                                          }
+                                        }}
+                                      />
+                                    </div>
                                   </div>
                                 </div>
                               );
@@ -1615,7 +1873,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                                         ? `发送失败：${m.errorText}（点击重发）`
                                         : "发送失败，点击重发"
                                     }
-                                    onClick={() => void sendDm(m.id, m.text)}
+                                    onClick={() => void sendDm(m.id, m.text, m.quote, m.replyToId)}
                                     className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--e-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--e-danger)] transition hover:bg-[var(--e-danger)] hover:text-white"
                                   >
                                     <AlertCircle className="h-3 w-3" />
@@ -1631,6 +1889,27 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                                         : "rounded-tl-[5px] border border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-ink)]"
                                   }`}
                                 >
+                                  {m.quote && !m.recalled && (
+                                    <button
+                                      type="button"
+                                      title="点击定位到被引用消息"
+                                      onClick={() =>
+                                        void jumpToDmMessage({
+                                          replyToId: m.replyToId,
+                                          quote: m.quote,
+                                          fromIndex: idx,
+                                        })
+                                      }
+                                      className={`mb-1.5 flex max-w-full cursor-pointer items-center gap-1.5 rounded-[9px] border-l-2 px-2.5 py-1 text-left text-[11.5px] transition ${
+                                        isMe
+                                          ? "border-white/75 bg-white/15 text-white/90 hover:bg-white/25"
+                                          : "border-[var(--e-accent)] bg-[var(--e-subtle)] text-[var(--e-muted)] hover:bg-[var(--e-active)] hover:text-[var(--e-ink)]"
+                                      }`}
+                                    >
+                                      <CornerUpLeft className="h-3 w-3 shrink-0" />
+                                      <span className="truncate">{m.quote}</span>
+                                    </button>
+                                  )}
                                   <div className="whitespace-pre-wrap break-words">{m.text}</div>
                                   {m.trans && !m.hideTrans && !m.recalled && (
                                     <div
@@ -1662,6 +1941,27 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                             <span className="tabular-nums">{m.time}</span>
                             {!m.recalled && !m.callKind && (
                               <div className="flex items-center gap-1 rounded-full border border-[var(--e-border)] bg-[var(--e-surface)] px-1.5 py-0.5 opacity-0 shadow-sm transition group-hover:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const myDisplayName = user?.nickname || profile.name || "我";
+                                    const isImg = Boolean(m.imageUrl || m.thumbnailUrl);
+                                    setDmReplyTarget({
+                                      id: m.id,
+                                      serverMsgId: m.serverMsgId,
+                                      seq: m.seq,
+                                      author: isMe ? myDisplayName : activePeer.name,
+                                      preview: isImg
+                                        ? formatMessagePreview("[图片]", locale)
+                                        : m.text.replace(/\s+/g, " ").trim().slice(0, 48),
+                                      messageType: isImg ? 1 : 0,
+                                    });
+                                  }}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 px-1 text-[11px] text-[var(--e-ink2)] hover:text-[var(--e-accent)]"
+                                >
+                                  <CornerUpLeft className="h-3 w-3" />
+                                  <span>回复</span>
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => void translateDm(activePeer.id, m.id, m.text)}
@@ -1743,6 +2043,35 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                     </Button>
                   </div>
                 ) : (
+                <div className="space-y-2">
+                  {dmReplyTarget && (
+                    <div className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--e-border)] bg-[var(--e-subtle)] px-3 py-1.5 text-[11.5px]">
+                      <button
+                        type="button"
+                        title="点击定位到被引用消息"
+                        onClick={() =>
+                          void jumpToDmMessage({
+                            replyToId: dmReplyTarget.serverMsgId || dmReplyTarget.id,
+                            quote: formatReplyQuoteLabel(dmReplyTarget.author, dmReplyTarget.preview),
+                          })
+                        }
+                        className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[var(--e-ink2)] transition hover:text-[var(--e-accent)]"
+                      >
+                        <CornerUpLeft className="h-3 w-3 shrink-0 text-[var(--e-accent)]" />
+                        <span className="truncate">
+                          回复 {formatReplyQuoteLabel(dmReplyTarget.author, dmReplyTarget.preview)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="取消引用回复"
+                        onClick={() => setDmReplyTarget(null)}
+                        className="cursor-pointer text-[var(--e-muted)] hover:text-[var(--e-ink)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                 <div className="flex items-center gap-1.5 rounded-[13px] border border-[var(--e-border-strong)] bg-[var(--e-bg)] p-1.5 pl-2.5 transition focus-within:border-[var(--e-accent)] focus-within:bg-[var(--e-surface)]">
                   <input
                     ref={dmImageInputRef}
@@ -1798,6 +2127,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                     <Send className="h-3.5 w-3.5" />
                     <span>发送</span>
                   </Button>
+                </div>
                 </div>
                 )}
               </div>
@@ -2751,6 +3081,49 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                           }
                         }}
                         label="允许同社群成员加我好友"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3 py-3">
+                      <div className="min-w-0">
+                        <div>在本社群展示我的在线状态</div>
+                        <div className="mt-0.5 text-[11px] text-[var(--e-muted)]">
+                          关闭后，你在本社群成员列表中将以离线状态展示
+                        </div>
+                      </div>
+                      <Switch
+                        checked={cmtyPrivacy.showOnlineStatus}
+                        onChange={async (v) => {
+                          const prevVal = cmtyPrivacy.showOnlineStatus;
+                          setCmtyPrivacy((p) => ({ ...p, showOnlineStatus: v }));
+                          if (!client) return;
+                          try {
+                            await client.cmty.updatePrivacySettings({
+                              communityId: activeCosmosKey,
+                              showOnlineStatus: v,
+                            });
+                            setToast(v ? "已在本社群公开在线状态" : "已在本社群隐藏在线状态");
+                            void syncCommunityMembersAndOnline(client, activeCosmosKey)
+                              .then((snap) => {
+                                if (typeof snap.onlineCount === "number") {
+                                  setCosmosList((prev) =>
+                                    prev.map((c) =>
+                                      c.key === activeCosmosKey ? { ...c, online: snap.onlineCount! } : c,
+                                    ),
+                                  );
+                                }
+                                if (snap.members) {
+                                  setMembers(snap.members);
+                                }
+                              })
+                              .catch(() => {});
+                          } catch (err) {
+                            setCmtyPrivacy((p) => ({ ...p, showOnlineStatus: prevVal }));
+                            setToast(
+                              err instanceof Error ? `更新隐私设置失败：${err.message}` : "更新隐私设置失败",
+                            );
+                          }
+                        }}
+                        label="在本社群展示我的在线状态"
                       />
                     </div>
                   </div>

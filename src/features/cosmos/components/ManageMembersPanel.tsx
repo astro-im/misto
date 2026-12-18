@@ -18,6 +18,8 @@ import { Dialog } from "@/shared/ui/Dialog";
 import { MistoAvatar } from "@/shared/ui/MistoAvatar";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
+import { resolveUserProfiles, type ResolvedUserProfile } from "@/adapters/sdk/mistoSdkSync";
+import { createCommunityMemberChangeDebouncer } from "@/features/cosmos/communityPresence";
 import { resolveCommunityRoleName, type CosmosRole } from "@/features/cosmos/permissions";
 import { cosmosMembersAtom, toastAtom } from "@/features/cosmos/model/mistoStore";
 
@@ -127,11 +129,12 @@ export function ManageMembersPanel({
 
   const [keywordInput, setKeywordInput] = useState("");
   const [debouncedKeyword, setDebouncedKeyword] = useState("");
-  const [filterMode, setFilterMode] = useState<"all" | "muted">("all");
+  const [filterMode, setFilterMode] = useState<"all" | "online" | "offline" | "muted">("all");
   const [page, setPage] = useState(1);
   const [jumpInput, setJumpInput] = useState("");
 
   const [rows, setRows] = useState<CmtyMemberRow[]>([]);
+  const [profileMap, setProfileMap] = useState<Map<string, ResolvedUserProfile>>(new Map());
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
 
@@ -156,9 +159,11 @@ export function ManageMembersPanel({
     if (!client) {
       // 无 SDK 时退回本地缓存分页
       const q = debouncedKeyword.toLowerCase();
-      const filtered = cachedMembers.filter((m) =>
-        q ? m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) : true,
-      );
+      const filtered = cachedMembers.filter((m) => {
+        if (filterMode === "online" && !m.online) return false;
+        if (filterMode === "offline" && m.online) return false;
+        return q ? m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) : true;
+      });
       const start = (page - 1) * PAGE_SIZE;
       setTotal(filtered.length);
       setRows(
@@ -167,6 +172,7 @@ export function ManageMembersPanel({
           nickname: m.name,
           role: m.roleCode === "owner" ? 2 : m.roleCode === "admin" ? 1 : 0,
           roleCodes: [m.roleCode],
+          isOnline: m.online,
         })),
       );
       return;
@@ -177,12 +183,20 @@ export function ManageMembersPanel({
       const res = await client.cmty.listMembers({
         communityId,
         keyword: debouncedKeyword || undefined,
+        isOnline: filterMode === "online" ? true : filterMode === "offline" ? false : undefined,
         isMuted: filterMode === "muted" ? true : undefined,
+        sortBy: "onlineFirst",
         page,
         pageSize: PAGE_SIZE,
       });
-      setRows(res.members ?? []);
-      setTotal(res.total ?? (res.members?.length ?? 0));
+      const list = res.members ?? [];
+      setRows(list);
+      setTotal(res.total ?? list.length);
+      const profiles = await resolveUserProfiles(
+        client,
+        list.map((item) => item.userId),
+      );
+      setProfileMap(profiles);
     } catch (err) {
       setToast(err instanceof Error ? `拉取成员列表失败：${err.message}` : "拉取成员列表失败");
     } finally {
@@ -193,6 +207,23 @@ export function ManageMembersPanel({
   useEffect(() => {
     void fetchMembers();
   }, [fetchMembers]);
+
+  useEffect(() => {
+    if (!client || !communityId) return;
+    const debouncer = createCommunityMemberChangeDebouncer(1000);
+    const onMemberChanged = (event: { communityId?: string }) => {
+      if (event?.communityId === communityId) {
+        debouncer.schedule(communityId, () => {
+          void fetchMembers();
+        });
+      }
+    };
+    client.cmty.on("member:changed", onMemberChanged);
+    return () => {
+      debouncer.cancelAll();
+      client.cmty.off("member:changed", onMemberChanged);
+    };
+  }, [client, communityId, fetchMembers]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const rangeStart = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
@@ -328,7 +359,9 @@ export function ManageMembersPanel({
               setPage(1);
             }}
             options={[
-              { value: "all", label: "全部成员" },
+              { value: "all", label: "全部" },
+              { value: "online", label: "在线" },
+              { value: "offline", label: "离线" },
               { value: "muted", label: "已禁言" },
             ]}
           />
@@ -373,7 +406,14 @@ export function ManageMembersPanel({
           </div>
         ) : (
           rows.map((m) => {
-            const displayName = m.nickname?.trim() || m.userId;
+            const resolved = profileMap.get(m.userId);
+            const liveName =
+              resolved?.nickname?.trim() && resolved.nickname.trim() !== m.userId
+                ? resolved.nickname.trim()
+                : "";
+            const displayName = liveName || m.nickname?.trim() || m.userId;
+            const avatarSrc = resolved?.avatar || m.avatar;
+            const isOnline = m.isOnline === true;
             const roleCode = resolveMemberRoleCode(m, roles, ownerId);
             const isOwnerRow = roleCode === "owner";
             const isAdminRow = roleCode === "admin" || roleCode === "cmty_admin";
@@ -394,17 +434,34 @@ export function ManageMembersPanel({
               >
                 <div className="flex items-center justify-between gap-2.5">
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                    <MistoAvatar
-                      src={m.avatar}
-                      fallback={displayName.slice(0, 1).toUpperCase()}
-                      bg={colorForId(m.userId)}
-                      alt={displayName}
-                      className="h-9 w-9 shrink-0 rounded-full text-[12px]"
-                    />
+                    <div className="relative shrink-0">
+                      <MistoAvatar
+                        src={avatarSrc}
+                        fallback={displayName.slice(0, 1).toUpperCase()}
+                        bg={colorForId(m.userId)}
+                        alt={displayName}
+                        className="h-9 w-9 rounded-full text-[12px]"
+                      />
+                      <span
+                        title={isOnline ? "在线" : "离线"}
+                        className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--e-surface-solid)] ${
+                          isOnline ? "bg-[var(--e-online)]" : "bg-[var(--e-border-strong)]"
+                        }`}
+                      />
+                    </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="truncate text-[13px] font-semibold text-[var(--e-text)]">
                           {displayName}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                            isOnline
+                              ? "bg-[var(--e-success-soft)] text-[var(--e-success)]"
+                              : "bg-[var(--e-surface-soft)] text-[var(--e-text-3)]"
+                          }`}
+                        >
+                          {isOnline ? "在线" : "离线"}
                         </span>
                         {m.isMuted && (
                           <span className="shrink-0 rounded-full bg-[rgba(217,119,6,0.12)] px-2 py-0.5 text-[10px] font-medium text-[#b45309]">

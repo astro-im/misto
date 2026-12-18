@@ -1,6 +1,6 @@
 "use client";
 /** 网站首页（兴趣社区氛围广场）：去工作台化设计 — 通透问候 + 横向好友私聊故事条 + 全幅海报式社群墙 + 分类兴趣发现流。 */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import {
@@ -75,6 +75,37 @@ export function CosmosHubView({
   const [showFriendReqs, setShowFriendReqs] = useState(false);
 
   const joined = cosmosList.filter((c) => c.joined);
+  const joinedKeysSignature = joined.map((c) => c.key).join(",");
+
+  // 进入社群大厅时对已加入社群做单次 CMTY/onlineCount 边界校准（零轮询，不查未加入社群）
+  useEffect(() => {
+    if (!client || !joinedKeysSignature) return;
+    let cancelled = false;
+    const keys = joinedKeysSignature.split(",").filter(Boolean);
+    void Promise.allSettled(keys.map((id) => client.cmty.onlineCount(id))).then((results) => {
+      if (cancelled) return;
+      const countMap = new Map<string, number>();
+      results.forEach((res, idx) => {
+        if (res.status === "fulfilled" && typeof res.value?.onlineCount === "number") {
+          countMap.set(keys[idx], Math.max(0, res.value.onlineCount));
+        }
+      });
+      if (countMap.size === 0) return;
+      setCosmosList((prev) => {
+        let changed = false;
+        const next = prev.map((c) => {
+          const updated = countMap.get(c.key);
+          if (updated === undefined || c.online === updated) return c;
+          changed = true;
+          return { ...c, online: updated };
+        });
+        return changed ? next : prev;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, joinedKeysSignature, setCosmosList]);
   const allDiscoverable = cosmosList.filter((c) => !c.joined);
   const categories = Array.from(new Set(allDiscoverable.map((c) => c.cat).filter(Boolean)));
   const discoverable = allDiscoverable
@@ -421,7 +452,7 @@ export function CosmosHubView({
                         <div className="mt-0.5 flex items-center gap-2.5 text-[11.5px] text-white/80">
                           <span className="inline-flex items-center gap-1">
                             <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
-                            {t("brief_online_count", { count: c.online || 1 })}
+                            {t("brief_online_count", { count: Math.max(0, c.online) })}
                           </span>
                           <span>·</span>
                           <span className="inline-flex items-center gap-1">

@@ -1,19 +1,38 @@
 "use client";
-/** 悬浮奇点 AI 光球与 ⌘K 指令面板：接入 @astro/sdk@1.1.5 AiService（chatReply / summarizeChannel / chatToPost / getPersona / getMyMemory / clearMyMemory）。 */
-import { useCallback, useEffect, useRef, useState } from "react";
+/** 悬浮奇点 AI 光球与 ⌘K 指令面板：接入 @astro/sdk@1.1.5 AiService，严格锁定目标文字频道消息快照并拦截空历史幻觉。 */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
-import { Brain, Command, Copy, Loader2, Sparkles, Square, Trash2 } from "lucide-react";
+import { Brain, Command, Copy, Hash, Loader2, Sparkles, Square, Trash2 } from "lucide-react";
 import { featureFlags } from "@/shared/config/features";
-import { activeSpaceTabAtom, aiPanelRequestAtom } from "@/shared/state/appAtoms";
+import {
+  activeSpaceTabAtom,
+  aiPanelRequestAtom,
+  hubOpenAtom,
+  type AiPanelRequest,
+} from "@/shared/state/appAtoms";
 import { Button } from "@/shared/ui/Button";
 import { Dialog } from "@/shared/ui/Dialog";
 import {
   activeChannelIdAtom,
   activeCosmosKeyAtom,
+  activeForumChannelIdAtom,
   channelMessagesAtom,
+  channelMessagesOwnerIdAtom,
+  channelsAtom,
+  cosmosMembersAtom,
+  personaAtom,
   toastAtom,
 } from "@/features/cosmos/model/mistoStore";
+import { canAccessChannel } from "@/features/cosmos/permissions";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
+import { syncChannelHistory } from "@/adapters/sdk/mistoSdkSync";
+import {
+  buildAiTurnsFromMessages,
+  buildScopedChannelSkillPrompt,
+  canReuseLocalChannelMessages,
+  resolveTargetAiTextChannel,
+  type AiChatTurnSeed,
+} from "@/features/ai/aiChannelContext";
 
 const POS_STORAGE_KEY = "misto.ai_orb.pos.v1";
 const EDGE_MARGIN = 12;
@@ -59,12 +78,18 @@ function getDefaultPos(): OrbPos {
 }
 
 export function FloatingAiOrb() {
-  const { client } = useMistoSdk();
+  const { client, user } = useMistoSdk();
+  const hubOpen = useAtomValue(hubOpenAtom);
   const activeCosmosKey = useAtomValue(activeCosmosKeyAtom);
   const activeChannelId = useAtomValue(activeChannelIdAtom);
+  const channels = useAtomValue(channelsAtom);
+  const members = useAtomValue(cosmosMembersAtom);
+  const userPersona = useAtomValue(personaAtom);
   const channelMessages = useAtomValue(channelMessagesAtom);
+  const channelMessagesOwnerId = useAtomValue(channelMessagesOwnerIdAtom);
   const [aiRequest, setAiRequest] = useAtom(aiPanelRequestAtom);
   const setSpaceTab = useSetAtom(activeSpaceTabAtom);
+  const setActiveForumChannelId = useSetAtom(activeForumChannelIdAtom);
   const setToast = useSetAtom(toastAtom);
 
   const [open, setOpen] = useState(false);
@@ -72,6 +97,7 @@ export function FloatingAiOrb() {
   const [answer, setAnswer] = useState<string>("");
   const [answerMeta, setAnswerMeta] = useState<string>("");
   const [lastMode, setLastMode] = useState<"chat" | "summarize" | "chatToPost">("chat");
+  const [lockedChannel, setLockedChannel] = useState<{ id: string; name: string } | null>(null);
   const [running, setRunning] = useState(false);
   const [errorText, setErrorText] = useState("");
   const [persona, setPersona] = useState<{ name: string; bio: string } | null>(null);
@@ -92,18 +118,33 @@ export function FloatingAiOrb() {
   } | null>(null);
   const suppressClickRef = useRef(false);
 
-  const buildRecentTurns = useCallback(() => {
-    return channelMessages
-      .filter((m) => !m.recalled && !m.isImage && m.text.trim().length > 0)
-      .slice(-20)
-      .map((m) => ({
-        senderId: m.authorId,
-        senderName: m.author,
-        role: 0 as const,
-        content: m.text.trim(),
-        ...(m.sentAtMs ? { sendTime: m.sentAtMs } : {}),
-      }));
-  }, [channelMessages]);
+  const currentUserId = user?.userId ?? "";
+  const visibleChannels = useMemo(() => {
+    const myMember = members.find((m) => m.id === currentUserId);
+    const effectiveRole = myMember?.roleCode || userPersona;
+    return channels.filter(
+      (c) =>
+        canAccessChannel(c, currentUserId, effectiveRole) ||
+        canAccessChannel(c, currentUserId, userPersona),
+    );
+  }, [channels, members, currentUserId, userPersona]);
+
+  const ambientTargetChannel = useMemo(
+    () =>
+      resolveTargetAiTextChannel({
+        channels: visibleChannels,
+        activeChannelId,
+        hubOpen,
+      }),
+    [visibleChannels, activeChannelId, hubOpen],
+  );
+
+  const effectiveDisplayChannel = lockedChannel ?? ambientTargetChannel;
+
+  // 切换社群、频道或进出大厅时解除旧锁定频道，防止残留上一频道上下文
+  useEffect(() => {
+    setLockedChannel(null);
+  }, [activeCosmosKey, activeChannelId, hubOpen]);
 
   const stopInflight = useCallback(() => {
     abortCtrlRef.current?.abort();
@@ -111,8 +152,36 @@ export function FloatingAiOrb() {
     setRunning(false);
   }, []);
 
+  const resolveVerifiedChannelTurns = useCallback(
+    async (
+      targetChannelId: string,
+      explicitReq?: Omit<AiPanelRequest, "nonce">,
+    ): Promise<AiChatTurnSeed[]> => {
+      if (
+        explicitReq?.turnsVerified &&
+        explicitReq.channelId === targetChannelId &&
+        Array.isArray(explicitReq.recentTurns)
+      ) {
+        return explicitReq.recentTurns;
+      }
+
+      if (canReuseLocalChannelMessages(targetChannelId, channelMessagesOwnerId)) {
+        return buildAiTurnsFromMessages(channelMessages);
+      }
+
+      if (!client || !user) return [];
+      const fetched = await syncChannelHistory(client, targetChannelId, user.userId);
+      return buildAiTurnsFromMessages(fetched.messages);
+    },
+    [channelMessages, channelMessagesOwnerId, client, user],
+  );
+
   const executeSkill = useCallback(
-    async (mode: "chat" | "summarize" | "chatToPost", inputText?: string) => {
+    async (
+      mode: "chat" | "summarize" | "chatToPost",
+      inputText?: string,
+      explicitReq?: Omit<AiPanelRequest, "nonce">,
+    ) => {
       abortCtrlRef.current?.abort();
       const ctrl = new AbortController();
       abortCtrlRef.current = ctrl;
@@ -127,45 +196,97 @@ export function FloatingAiOrb() {
         return;
       }
 
-      const recentTurns = buildRecentTurns();
-      const cmtyId = activeCosmosKey || undefined;
-      const channelId = activeChannelId || undefined;
+      const targetChannel = resolveTargetAiTextChannel({
+        channels: visibleChannels,
+        activeChannelId,
+        explicitChannelId: explicitReq?.channelId ?? lockedChannel?.id,
+        explicitChannelName: explicitReq?.channelName ?? lockedChannel?.name,
+        hubOpen,
+      });
+
+      if (targetChannel) {
+        setLockedChannel(targetChannel);
+      }
+
+      const cmtyId = explicitReq?.cmtyId || (!hubOpen ? activeCosmosKey : "") || undefined;
+      const channelId = targetChannel?.id || undefined;
+      const channelLabel = targetChannel?.name || "当前频道";
 
       try {
-        const res =
-          mode === "summarize"
-            ? await client.ai.summarizeChannel(
-                {
-                  cmtyId,
-                  channelId,
-                  ...(inputText?.trim() ? { inputText: inputText.trim() } : {}),
-                  ...(recentTurns.length > 0
-                    ? { recentTurns }
-                    : { inputText: inputText?.trim() || "请总结当前频道讨论要点" }),
-                },
-                { signal: ctrl.signal },
-              )
-            : mode === "chatToPost"
-              ? await client.ai.chatToPost(
+        if (mode === "summarize" || mode === "chatToPost") {
+          if (!targetChannel) {
+            setRunning(false);
+            setAnswer("请先进入具体的社群文字频道，再对该频道执行总结或聊转干货。");
+            setAnswerMeta("");
+            return;
+          }
+
+          const recentTurns = await resolveVerifiedChannelTurns(targetChannel.id, explicitReq);
+          if (ctrl.signal.aborted) return;
+
+          if (recentTurns.length === 0) {
+            setRunning(false);
+            setAnswer(
+              mode === "chatToPost"
+                ? `当前频道（#${channelLabel}）暂无可整理的文字聊天记录，先在频道里聊几句再来一键转干货吧。`
+                : `当前频道（#${channelLabel}）暂无可总结的文字聊天记录。`,
+            );
+            setAnswerMeta(`#${channelLabel}`);
+            return;
+          }
+
+          const scopedPrompt = buildScopedChannelSkillPrompt(mode, channelLabel, inputText);
+          const res =
+            mode === "summarize"
+              ? await client.ai.summarizeChannel(
                   {
                     cmtyId,
-                    channelId,
-                    ...(inputText?.trim() ? { inputText: inputText.trim() } : {}),
-                    ...(recentTurns.length > 0
-                      ? { recentTurns }
-                      : { inputText: inputText?.trim() || "请整理一份结构化干货草稿" }),
+                    channelId: targetChannel.id,
+                    inputText: scopedPrompt,
+                    recentTurns,
                   },
                   { signal: ctrl.signal },
                 )
-              : await client.ai.chatReply(
+              : await client.ai.chatToPost(
                   {
                     cmtyId,
-                    channelId,
-                    inputText: inputText?.trim() || "你好",
-                    ...(recentTurns.length > 0 ? { recentTurns } : {}),
+                    channelId: targetChannel.id,
+                    inputText: scopedPrompt,
+                    recentTurns,
                   },
                   { signal: ctrl.signal },
                 );
+
+          if (ctrl.signal.aborted) return;
+          const text =
+            res.fullText?.trim() ||
+            res.segments?.map((s) => s.text).filter(Boolean).join("\n") ||
+            "（AI 未返回文本内容）";
+          setAnswer(text);
+          const metaParts = [
+            `#${channelLabel}`,
+            res.personaName || persona?.name || "奇点 AI",
+            res.costMs ? `${(res.costMs / 1000).toFixed(1)}s` : "",
+          ].filter(Boolean);
+          setAnswerMeta(metaParts.join(" · "));
+          return;
+        }
+
+        // 普通问答：仅当本地消息明确归属当前目标频道时附带上下文，绝不夹带其他频道残留记录
+        const chatTurns =
+          targetChannel && canReuseLocalChannelMessages(targetChannel.id, channelMessagesOwnerId)
+            ? buildAiTurnsFromMessages(channelMessages)
+            : [];
+
+        const res = await client.ai.chatReply(
+          {
+            cmtyId,
+            channelId,
+            inputText: inputText?.trim() || "你好",
+            ...(chatTurns.length > 0 ? { recentTurns: chatTurns } : {}),
+          },
+          { signal: ctrl.signal },
+        );
 
         if (ctrl.signal.aborted) return;
         const text =
@@ -174,6 +295,7 @@ export function FloatingAiOrb() {
           "（AI 未返回文本内容）";
         setAnswer(text);
         const metaParts = [
+          targetChannel ? `#${targetChannel.name}` : "",
           res.personaName || persona?.name || "奇点 AI",
           res.costMs ? `${(res.costMs / 1000).toFixed(1)}s` : "",
         ].filter(Boolean);
@@ -189,17 +311,29 @@ export function FloatingAiOrb() {
         }
       }
     },
-    [client, activeCosmosKey, activeChannelId, buildRecentTurns, persona?.name],
+    [
+      client,
+      visibleChannels,
+      activeChannelId,
+      lockedChannel,
+      hubOpen,
+      activeCosmosKey,
+      resolveVerifiedChannelTurns,
+      channelMessagesOwnerId,
+      channelMessages,
+      persona?.name,
+    ],
   );
 
   // 打开面板时拉取当前生效 AI 人设（APP / CMTY / CHANNEL 继承解析）
   useEffect(() => {
     if (!open || !client) return;
     let cancelled = false;
+    const targetChId = effectiveDisplayChannel?.id;
     void client.ai
       .getPersona({
-        ...(activeCosmosKey ? { cmtyId: activeCosmosKey } : {}),
-        ...(activeChannelId ? { channelId: activeChannelId } : {}),
+        ...(!hubOpen && activeCosmosKey ? { cmtyId: activeCosmosKey } : {}),
+        ...(targetChId ? { channelId: targetChId } : {}),
       })
       .then((p) => {
         if (!cancelled && p?.name) {
@@ -212,15 +346,18 @@ export function FloatingAiOrb() {
     return () => {
       cancelled = true;
     };
-  }, [open, client, activeCosmosKey, activeChannelId]);
+  }, [open, client, hubOpen, activeCosmosKey, effectiveDisplayChannel?.id]);
 
-  // 响应外部入口（如频道顶栏「AI 摘要」「聊转干货」）唤起并立即执行
+  // 响应外部入口（如频道顶栏「AI 摘要」「聊转干货」）唤起并锁定该频道快照立即执行
   useEffect(() => {
     if (!aiRequest || !featureFlags.enableAi) return;
     setOpen(true);
-    const { mode = "chat", prompt } = aiRequest;
+    const reqSnapshot = aiRequest;
     setAiRequest(null);
-    void executeSkill(mode, prompt);
+    if (reqSnapshot.channelId && reqSnapshot.channelName) {
+      setLockedChannel({ id: reqSnapshot.channelId, name: reqSnapshot.channelName });
+    }
+    void executeSkill(reqSnapshot.mode ?? "chat", reqSnapshot.prompt, reqSnapshot);
   }, [aiRequest, setAiRequest, executeSkill]);
 
   // 初始化光球位置
@@ -241,44 +378,39 @@ export function FloatingAiOrb() {
         }
       }
     } catch {
-      /* ignore invalid storage */
+      /* 忽略 storage 异常 */
     }
     setPos(initial);
 
     const onResize = () => {
-      setPos((prev) => (prev ? clampPos(prev.x, prev.y) : getDefaultPos()));
+      setPos((prev) => {
+        if (!prev) return getDefaultPos();
+        const size = getOrbSize();
+        const stickRight = prev.x + size / 2 >= window.innerWidth / 2;
+        const nextX = stickRight ? window.innerWidth - size - EDGE_MARGIN : EDGE_MARGIN;
+        return clampPos(nextX, prev.y);
+      });
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // 全局 ⌘K / Ctrl+K 快捷键唤起
   useEffect(() => {
     if (!featureFlags.enableAi) return;
-    function handleKeyDown(e: KeyboardEvent) {
+    const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setOpen((prev) => !prev);
+        setOpen((v) => !v);
       }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   if (!featureFlags.enableAi) return null;
 
-  function persistPos(next: OrbPos) {
-    if (typeof window === "undefined") return;
-    try {
-      const size = getOrbSize();
-      const side = next.x + size / 2 < window.innerWidth / 2 ? "left" : "right";
-      const yRatio = next.y / Math.max(1, window.innerHeight);
-      window.localStorage.setItem(POS_STORAGE_KEY, JSON.stringify({ side, yRatio }));
-    } catch {
-      /* ignore quota errors */
-    }
-  }
-
-  function handlePointerDown(e: React.PointerEvent<HTMLButtonElement>) {
+  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const current = pos ?? getDefaultPos();
     dragRef.current = {
@@ -289,50 +421,62 @@ export function FloatingAiOrb() {
       originY: current.y,
       moved: false,
     };
-    suppressClickRef.current = false;
     e.currentTarget.setPointerCapture(e.pointerId);
-  }
+  };
 
-  function handlePointerMove(e: React.PointerEvent<HTMLButtonElement>) {
-    const state = dragRef.current;
-    if (!state || state.pointerId !== e.pointerId) return;
-    const dx = e.clientX - state.startX;
-    const dy = e.clientY - state.startY;
-    if (!state.moved && Math.hypot(dx, dy) > 6) {
-      state.moved = true;
+  const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (!d.moved && Math.hypot(dx, dy) > 5) {
+      d.moved = true;
       setDragging(true);
     }
-    if (state.moved) {
-      setPos(clampPos(state.originX + dx, state.originY + dy));
+    if (d.moved) {
+      setPos(clampPos(d.originX + dx, d.originY + dy));
     }
-  }
+  };
 
-  function finishDrag(e: React.PointerEvent<HTMLButtonElement>) {
-    const state = dragRef.current;
-    if (!state || state.pointerId !== e.pointerId) return;
+  const finishDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
     dragRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (state.moved) {
+    if (d.moved) {
       suppressClickRef.current = true;
       setDragging(false);
-      const size = getOrbSize();
-      const cur = clampPos(
-        state.originX + (e.clientX - state.startX),
-        state.originY + (e.clientY - state.startY),
-      );
-      const snapX =
-        cur.x + size / 2 < window.innerWidth / 2
-          ? EDGE_MARGIN
-          : window.innerWidth - size - EDGE_MARGIN;
-      const snapped = clampPos(snapX, cur.y);
-      setPos(snapped);
-      persistPos(snapped);
+      if (typeof window !== "undefined") {
+        const size = getOrbSize();
+        const current = clampPos(d.originX + (e.clientX - d.startX), d.originY + (e.clientY - d.startY));
+        const side: "left" | "right" =
+          current.x + size / 2 < window.innerWidth / 2 ? "left" : "right";
+        const snappedX = side === "left" ? EDGE_MARGIN : window.innerWidth - size - EDGE_MARGIN;
+        const snapped = clampPos(snappedX, current.y);
+        setPos(snapped);
+        try {
+          window.localStorage.setItem(
+            POS_STORAGE_KEY,
+            JSON.stringify({
+              side,
+              yRatio: Math.min(1, Math.max(0, snapped.y / Math.max(1, window.innerHeight))),
+            }),
+          );
+        } catch {
+          /* 忽略持久化失败 */
+        }
+      }
     }
-  }
+  };
 
-  async function toggleMemory() {
+  const handleClose = () => {
+    stopInflight();
+    setOpen(false);
+  };
+
+  const toggleMemory = async () => {
     if (memoryOpen) {
       setMemoryOpen(false);
       return;
@@ -343,34 +487,29 @@ export function FloatingAiOrb() {
     try {
       const list = await client.ai.getMyMemory();
       setMemories(
-        (list ?? []).map((m) => ({
-          memoryId: m.memoryId,
-          summary: m.summary,
-          updateTime: m.updateTime,
+        (list ?? []).map((item) => ({
+          memoryId: item.memoryId,
+          summary: item.summary,
+          updateTime: item.updateTime,
         })),
       );
-    } catch {
-      setMemories([]);
+    } catch (err) {
+      setToast(err instanceof Error ? `读取记忆失败：${err.message}` : "读取 AI 记忆失败");
     } finally {
       setMemoryLoading(false);
     }
-  }
+  };
 
-  async function handleClearMemory() {
+  const handleClearMemory = async () => {
     if (!client) return;
     try {
       await client.ai.clearMyMemory();
       setMemories([]);
       setToast("已清空我的 AI 记忆");
     } catch (err) {
-      setToast(err instanceof Error ? `清空失败：${err.message}` : "清空记忆失败");
+      setToast(err instanceof Error ? `清空失败：${err.message}` : "清空 AI 记忆失败");
     }
-  }
-
-  function handleClose() {
-    stopInflight();
-    setOpen(false);
-  }
+  };
 
   return (
     <>
@@ -447,6 +586,17 @@ export function FloatingAiOrb() {
         }
       >
         <div className="space-y-3.5">
+          {/* 当前绑定的目标频道上下文提示，杜绝隐式读取未知频道 */}
+          {effectiveDisplayChannel ? (
+            <div className="flex items-center justify-between rounded-[9px] border border-[var(--e-border)] bg-[var(--e-bg)]/70 px-3 py-1.5 text-[11.5px] text-[var(--e-muted)]">
+              <span>当前关联文字频道</span>
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--e-ink)]">
+                <Hash className="h-3 w-3 text-[var(--e-accent)]" />
+                <span>{effectiveDisplayChannel.name}</span>
+              </span>
+            </div>
+          ) : null}
+
           <div className="flex items-center gap-2 rounded-[10px] border border-[var(--e-border)] bg-[var(--e-subtle)] px-3">
             <Command className="h-4 w-4 text-[var(--e-muted)]" />
             <input
@@ -470,20 +620,28 @@ export function FloatingAiOrb() {
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
             <button
               type="button"
-              disabled={running}
-              onClick={() => void executeSkill("summarize", "总结当前频道最近 20 条讨论要点")}
-              className="flex cursor-pointer items-center justify-between rounded-[9px] border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2.5 text-left text-[12.5px] text-[var(--e-ink)] transition hover:border-[var(--e-accent)] hover:bg-[var(--e-hover)] disabled:opacity-50"
+              disabled={running || !effectiveDisplayChannel}
+              onClick={() => void executeSkill("summarize")}
+              className="flex cursor-pointer items-center justify-between rounded-[9px] border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2.5 text-left text-[12.5px] text-[var(--e-ink)] transition hover:border-[var(--e-accent)] hover:bg-[var(--e-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <span>总结当前频道最近讨论</span>
+              <span className="truncate">
+                {effectiveDisplayChannel
+                  ? `总结 #${effectiveDisplayChannel.name} 讨论`
+                  : "总结当前频道最近讨论"}
+              </span>
               <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--e-accent)]" />
             </button>
             <button
               type="button"
-              disabled={running}
-              onClick={() => void executeSkill("chatToPost", "把今天精华讨论整理成干货草稿")}
-              className="flex cursor-pointer items-center justify-between rounded-[9px] border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2.5 text-left text-[12.5px] text-[var(--e-ink)] transition hover:border-[var(--e-accent)] hover:bg-[var(--e-hover)] disabled:opacity-50"
+              disabled={running || !effectiveDisplayChannel}
+              onClick={() => void executeSkill("chatToPost")}
+              className="flex cursor-pointer items-center justify-between rounded-[9px] border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2.5 text-left text-[12.5px] text-[var(--e-ink)] transition hover:border-[var(--e-accent)] hover:bg-[var(--e-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <span>精华讨论转干货草稿</span>
+              <span className="truncate">
+                {effectiveDisplayChannel
+                  ? `#${effectiveDisplayChannel.name} 转干货草稿`
+                  : "精华讨论转干货草稿"}
+              </span>
               <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--e-accent)]" />
             </button>
           </div>
@@ -491,7 +649,11 @@ export function FloatingAiOrb() {
           {running && (
             <div className="flex items-center gap-2 rounded-[12px] border border-[var(--e-ai-border)] [background:var(--e-ai-soft)] px-3.5 py-3 text-[12.5px] text-[var(--e-ink2)]">
               <Loader2 className="h-4 w-4 animate-spin text-[var(--e-accent)]" />
-              <span>奇点 AI 正在结合上下文思考中…</span>
+              <span>
+                {effectiveDisplayChannel && lastMode !== "chat"
+                  ? `正在读取 #${effectiveDisplayChannel.name} 聊天记录并生成…`
+                  : "奇点 AI 正在结合上下文思考中…"}
+              </span>
             </div>
           )}
 
@@ -522,13 +684,17 @@ export function FloatingAiOrb() {
                     <button
                       type="button"
                       onClick={() => {
+                        void navigator.clipboard?.writeText(answer);
+                        if (effectiveDisplayChannel?.id) {
+                          setActiveForumChannelId(effectiveDisplayChannel.id);
+                        }
                         setSpaceTab("forum");
                         setOpen(false);
-                        setToast("已切换至干货区，可直接粘贴发布");
+                        setToast("已复制草稿并切换至干货区，可直接粘贴发布");
                       }}
                       className="cursor-pointer font-medium text-[var(--e-accent)] hover:underline"
                     >
-                      前往干货区 →
+                      复制并去干货区 →
                     </button>
                   )}
                 </div>

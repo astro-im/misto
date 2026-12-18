@@ -1,19 +1,21 @@
 @import "tailwindcss";
 
-/* Misto · 奇点俱乐部 晨雾星尘（Ethereal Aura）语义变量 */
+/* Misto · 奇点俱乐部 晨雾星尘 / 晨雾星轨（Ethereal Aura）语义变量 */
 :root,
 [data-theme="light"] {
-  --e-bg: #f8f9fc;
+  --e-bg: #eef1f8;
   --e-surface: #ffffff;
-  --e-subtle: #f1f3f9;
+  --e-subtle: #e7ebf5;
   --e-glass: rgba(255, 255, 255, 0.84);
-  --e-hover: rgba(91, 91, 240, 0.06);
-  --e-active: rgba(91, 91, 240, 0.105);
+  --e-rail-glass: rgba(255, 255, 255, 0.62);
+  --e-header-glass: rgba(250, 251, 255, 0.76);
+  --e-hover: rgba(91, 91, 240, 0.068);
+  --e-active: rgba(91, 91, 240, 0.115);
   --e-ink: #14161f;
-  --e-ink2: #4a4f63;
-  --e-muted: #848a9e;
-  --e-border: rgba(20, 22, 31, 0.068);
-  --e-border-strong: rgba(20, 22, 31, 0.12);
+  --e-ink2: #484e64;
+  --e-muted: #7c839a;
+  --e-border: rgba(22, 28, 54, 0.082);
+  --e-border-strong: rgba(22, 28, 54, 0.14);
   --e-accent: #5b5bf0;
   --e-accent-fg: #ffffff;
   --e-online: #10b981;
@@ -29,24 +31,48 @@
   );
   --e-ai-soft: linear-gradient(
     135deg,
-    rgba(129, 140, 248, 0.1),
-    rgba(56, 189, 248, 0.075),
-    rgba(244, 114, 182, 0.075)
+    rgba(129, 140, 248, 0.11),
+    rgba(56, 189, 248, 0.08),
+    rgba(244, 114, 182, 0.08)
   );
-  --e-ai-border: rgba(129, 140, 248, 0.26);
+  --e-ai-border: rgba(129, 140, 248, 0.28);
+  --e-canvas-wash:
+    radial-gradient(ellipse 72% 56% at 8% 4%, rgba(129, 140, 248, 0.22) 0%, rgba(129, 140, 248, 0.06) 48%, transparent 76%),
+    radial-gradient(ellipse 62% 52% at 92% 8%, rgba(56, 189, 248, 0.18) 0%, rgba(99, 102, 241, 0.05) 50%, transparent 76%),
+    radial-gradient(ellipse 66% 58% at 18% 96%, rgba(244, 114, 182, 0.16) 0%, rgba(167, 139, 250, 0.06) 48%, transparent 75%),
+    radial-gradient(ellipse 58% 50% at 86% 92%, rgba(129, 140, 248, 0.14) 0%, transparent 72%),
+    linear-gradient(165deg, #eaeff9 0%, #f1f4fb 46%, #e9edf7 100%);
   --e-aura-1: radial-gradient(
     circle,
-    rgba(129, 140, 248, 0.18) 0%,
-    rgba(56, 189, 248, 0.06) 45%,
-    transparent 70%
+    rgba(99, 102, 241, 0.23) 0%,
+    rgba(56, 189, 248, 0.1) 46%,
+    transparent 72%
   );
   --e-aura-2: radial-gradient(
     circle,
-    rgba(244, 114, 182, 0.12) 0%,
-    transparent 65%
+    rgba(244, 114, 182, 0.17) 0%,
+    rgba(167, 139, 250, 0.09) 45%,
+    transparent 70%
   );
-  --e-shadow: 0 8px 30px rgba(24, 28, 60, 0.045);
-  --e-dialog-shadow: 0 22px 60px rgba(15, 18, 36, 0.16);
+  --e-aura-3: radial-gradient(
+    circle,
+    rgba(56, 189, 248, 0.17) 0%,
+    rgba(129, 140, 248, 0.08) 48%,
+    transparent 72%
+  );
+  --e-grid-dot: rgba(58, 68, 118, 0.125);
+  --e-orbit-stroke: rgba(79, 90, 165, 0.115);
+  --e-orbit-accent: rgba(91, 91, 240, 0.26);
+  --e-top-sheen: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.9), transparent);
+  --e-shadow:
+    0 1px 2px rgba(16, 22, 48, 0.04),
+    0 14px 38px -8px rgba(24, 34, 78, 0.085),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --e-rail-shadow:
+    0 1px 2px rgba(16, 22, 48, 0.025),
+    0 8px 24px -6px rgba(24, 34, 78, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+  --e-dialog-shadow: 0 24px 64px rgba(15, 18, 36, 0.18);
   --e-surface-solid: var(--e-surface);
   --e-surface-soft: var(--e-subtle);
   --e-text: var(--e-ink);
@@ -61,19 +87,21 @@
 }
 
 [data-theme="dark"] {
-  --e-bg: #0c0f17;
-  --e-surface: #131724;
-  --e-subtle: #1b2032;
-  --e-glass: rgba(19, 23, 36, 0.86);
-  --e-hover: rgba(165, 180, 252, 0.08);
-  --e-active: rgba(165, 180, 252, 0.14);
+  --e-bg: #090c14;
+  --e-surface: #131826;
+  --e-subtle: #1b2235;
+  --e-glass: rgba(19, 24, 38, 0.8);
+  --e-rail-glass: rgba(16, 21, 34, 0.58);
+  --e-header-glass: rgba(13, 17, 28, 0.76);
+  --e-hover: rgba(165, 180, 252, 0.085);
+  --e-active: rgba(165, 180, 252, 0.145);
   --e-ink: #f2f4fc;
   --e-ink2: #bcc3d8;
   --e-muted: #7c849e;
-  --e-border: rgba(255, 255, 255, 0.075);
-  --e-border-strong: rgba(255, 255, 255, 0.13);
+  --e-border: rgba(255, 255, 255, 0.085);
+  --e-border-strong: rgba(255, 255, 255, 0.145);
   --e-accent: #818cf8;
-  --e-accent-fg: #0c0f17;
+  --e-accent-fg: #090c14;
   --e-online: #34d399;
   --e-amber: #fbbf24;
   --e-danger: #f87171;
@@ -84,19 +112,43 @@
     rgba(244, 114, 182, 0.095)
   );
   --e-ai-border: rgba(165, 180, 252, 0.26);
+  --e-canvas-wash:
+    radial-gradient(ellipse 72% 56% at 10% 4%, rgba(99, 102, 241, 0.22) 0%, rgba(99, 102, 241, 0.06) 50%, transparent 76%),
+    radial-gradient(ellipse 60% 50% at 90% 8%, rgba(56, 189, 248, 0.14) 0%, transparent 74%),
+    radial-gradient(ellipse 66% 56% at 16% 96%, rgba(244, 114, 182, 0.14) 0%, rgba(139, 92, 246, 0.06) 48%, transparent 75%),
+    radial-gradient(ellipse 56% 48% at 86% 92%, rgba(129, 140, 248, 0.13) 0%, transparent 72%),
+    linear-gradient(165deg, #070a12 0%, #0b101d 48%, #080b14 100%);
   --e-aura-1: radial-gradient(
     circle,
-    rgba(129, 140, 248, 0.22) 0%,
-    rgba(56, 189, 248, 0.08) 45%,
+    rgba(129, 140, 248, 0.24) 0%,
+    rgba(56, 189, 248, 0.09) 46%,
     transparent 70%
   );
   --e-aura-2: radial-gradient(
     circle,
-    rgba(244, 114, 182, 0.15) 0%,
-    transparent 65%
+    rgba(244, 114, 182, 0.16) 0%,
+    rgba(139, 92, 246, 0.08) 46%,
+    transparent 68%
   );
-  --e-shadow: 0 12px 36px rgba(0, 0, 0, 0.38);
-  --e-dialog-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  --e-aura-3: radial-gradient(
+    circle,
+    rgba(56, 189, 248, 0.15) 0%,
+    rgba(99, 102, 241, 0.07) 48%,
+    transparent 70%
+  );
+  --e-grid-dot: rgba(165, 180, 252, 0.115);
+  --e-orbit-stroke: rgba(148, 163, 235, 0.105);
+  --e-orbit-accent: rgba(165, 180, 252, 0.26);
+  --e-top-sheen: linear-gradient(90deg, transparent, rgba(165, 180, 252, 0.18), transparent);
+  --e-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 18px 46px -8px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.075);
+  --e-rail-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.3),
+    0 10px 28px -6px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --e-dialog-shadow: 0 24px 64px rgba(0, 0, 0, 0.58);
   --e-surface-solid: var(--e-surface);
   --e-surface-soft: var(--e-subtle);
   --e-text: var(--e-ink);
@@ -193,6 +245,36 @@ select {
   animation: misto-drift 18s ease-in-out infinite;
 }
 
+.misto-drift-slow {
+  animation: misto-drift 26s ease-in-out -7s infinite reverse;
+}
+
+/* 边缘清晰、中心柔和渐隐的 24px 建筑微点阵层 */
+.misto-backdrop-dots {
+  background-image: radial-gradient(var(--e-grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(
+    ellipse 88% 82% at 50% 48%,
+    rgba(0, 0, 0, 0.24) 0%,
+    rgba(0, 0, 0, 0.62) 56%,
+    rgba(0, 0, 0, 0.95) 100%
+  );
+  -webkit-mask-image: radial-gradient(
+    ellipse 88% 82% at 50% 48%,
+    rgba(0, 0, 0, 0.24) 0%,
+    rgba(0, 0, 0, 0.62) 56%,
+    rgba(0, 0, 0, 0.95) 100%
+  );
+}
+
+/* 极轻微亚麻/胶片噪点，消除大面积弥散渐变色带 */
+.misto-backdrop-grain {
+  opacity: 0.025;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 180px 180px;
+}
+
 @keyframes misto-voice-ripple {
   0% {
     transform: scale(1);
@@ -216,6 +298,7 @@ select {
   .misto-orb,
   .misto-enter,
   .misto-drift,
+  .misto-drift-slow,
   .misto-voice-ripple,
   .misto-voice-ripple-delay {
     animation: none;

@@ -402,6 +402,7 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
               articleId: post.id,
               requestId: createRequestId("rvk"),
               expectedVersion: post.version ?? 1,
+              reason: "管理员复核撤销对外预览",
             });
         setPosts((prev) =>
           prev.map((p) =>
@@ -461,6 +462,7 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
             requestId,
             expectedVersion,
             closed: nextValue,
+            ...(nextValue ? { reason: "管理员开启评论锁定" } : {}),
           });
         }
         setPosts((prev) =>
@@ -494,6 +496,7 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
           articleId: targetId,
           requestId: createRequestId("del_art"),
           expectedVersion: deleteConfirmPost.version ?? 1,
+          reason: "违反社群干货区治理规范",
         });
       } catch (err) {
         setToast(err instanceof Error ? `删帖失败：${err.message}` : "删帖失败");
@@ -644,6 +647,7 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
             articleId: postId,
             commentId,
             requestId: createRequestId("del_cmt"),
+            reason: "违反社群评论互动规范",
           });
         }
       } catch (err) {

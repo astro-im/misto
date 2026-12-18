@@ -217,6 +217,7 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
               articleId: p.id,
               requestId: createRequestId("rvk"),
               expectedVersion: p.version ?? 1,
+              reason: "管理员复核撤销对外预览",
             });
         syncPatch(p.id, (item) => ({
           ...item,
@@ -245,11 +246,13 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
         syncPatch(p.id, (item) => ({ ...item, essence: res.featured, version: res.version }));
         setToast(res.featured ? "已设为精华" : "已取消精华");
       } else if (kind === "locked") {
+        const nextClosed = !p.locked;
         const res = await client.cmch.setArticleModerationClosed(chId, {
           articleId: p.id,
           requestId: createRequestId("lock"),
           expectedVersion: p.version ?? 1,
-          closed: !p.locked,
+          closed: nextClosed,
+          ...(nextClosed ? { reason: "管理员开启评论锁定" } : {}),
         });
         syncPatch(p.id, (item) => ({
           ...item,
@@ -262,6 +265,7 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
           articleId: p.id,
           requestId: createRequestId("del_art"),
           expectedVersion: p.version ?? 1,
+          reason: "违反社群干货区治理规范",
         });
         syncRemove(p.id);
         setToast("已删除帖子");

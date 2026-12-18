@@ -1,13 +1,14 @@
 "use client";
-/** 创建社群弹窗：支持「AI 一句话自动填表 → 人工审核微调 → 确认创建」，完整覆盖 CreateCommunityOptions 硬性配置。 */
+/** 创建社群弹窗：极简一屏创建体验（Logo 上传 + 名称简介 + 三选一空间类型 + 可选 AI 帮填），后台自动补齐合规默认文字/语音频道结构。 */
 import { useEffect, useRef, useState } from "react";
 import { useSetAtom } from "jotai";
-import { Hash, ImagePlus, Loader2, Mic, Plus, Sparkles, Trash2 } from "lucide-react";
+import { Camera, Check, ImagePlus, Loader2, Sparkles, Upload } from "lucide-react";
 import type { TopicCategory } from "@astro/sdk/browser";
 import { Dialog } from "@/shared/ui/Dialog";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { featureFlags } from "@/shared/config/features";
+import { useI18n } from "@/shared/i18n";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
 import { mapCommunityToCosmos } from "@/adapters/sdk/mistoSdkSync";
 import {
@@ -16,34 +17,90 @@ import {
   toastAtom,
 } from "@/features/cosmos/model/mistoStore";
 
-export interface DraftChannelItem {
-  id: string;
+interface ChannelSeedItem {
   groupName: string;
   channelName: string;
   channelType: 0 | 1;
 }
 
-const DEFAULT_CHANNELS: DraftChannelItem[] = [
-  { id: "ch_1", groupName: "交流频道", channelName: "综合大厅", channelType: 0 },
-  { id: "ch_2", groupName: "交流频道", channelName: "干货沉淀", channelType: 0 },
-  { id: "ch_3", groupName: "语音交流", channelName: "主题语音房", channelType: 1 },
+const DEFAULT_CHANNEL_SEEDS: ChannelSeedItem[] = [
+  { groupName: "交流频道", channelName: "综合大厅", channelType: 0 },
+  { groupName: "交流频道", channelName: "干货沉淀", channelType: 0 },
+  { groupName: "语音交流", channelName: "主题语音房", channelType: 1 },
 ];
 
-const THEME_COLORS = [
-  "#6366F1",
-  "#8B5CF6",
-  "#EC4899",
-  "#0EA5E9",
-  "#10B981",
-  "#F59E0B",
-  "#EF4444",
+/** 保障传给服务端的初始频道一定同时包含至少 1 个文字频道与 1 个语音频道，符合语音房与文字区规则。 */
+function ensureCompliantChannelSeeds(raw: ChannelSeedItem[]): ChannelSeedItem[] {
+  const cleaned = raw
+    .map((c) => ({
+      groupName: c.groupName.trim() || "交流频道",
+      channelName: c.channelName.trim(),
+      channelType: c.channelType,
+    }))
+    .filter((c) => c.channelName.length > 0)
+    .slice(0, 8);
+
+  if (cleaned.length === 0) return DEFAULT_CHANNEL_SEEDS;
+  const result = [...cleaned];
+  if (!result.some((c) => c.channelType === 0)) {
+    result.unshift({ groupName: "交流频道", channelName: "综合大厅", channelType: 0 });
+  }
+  if (!result.some((c) => c.channelType === 1)) {
+    result.push({ groupName: "语音交流", channelName: "主题语音房", channelType: 1 });
+  }
+  return result;
+}
+
+const THEME_PALETTE = [
+  { hex: "#5B5BF0", accent2: "#818CF8", label: "星云靛" },
+  { hex: "#7C3AED", accent2: "#C084FC", label: "极光紫" },
+  { hex: "#EC4899", accent2: "#F472B6", label: "晨曦粉" },
+  { hex: "#0284C7", accent2: "#38BDF8", label: "冰川蓝" },
+  { hex: "#059669", accent2: "#34D399", label: "松针绿" },
+  { hex: "#D97706", accent2: "#FBBF24", label: "琥珀金" },
+  { hex: "#E11D48", accent2: "#FB7185", label: "绯红星" },
 ] as const;
 
-const LANGUAGE_OPTIONS = [
-  { value: "zh-CN", label: "简体中文" },
-  { value: "en-US", label: "English" },
-  { value: "ja-JP", label: "日本語" },
-] as const;
+type SpaceAccessPreset = "public_open" | "public_apply" | "private_invite";
+
+const SPACE_PRESET_MAP: Record<
+  SpaceAccessPreset,
+  {
+    visibility: "public" | "private";
+    accessRule: "open" | "apply" | "invite";
+    hint: string;
+  }
+> = {
+  public_open: {
+    visibility: "public",
+    accessRule: "open",
+    hint: "展示在发现广场，任何人可直接加入",
+  },
+  public_apply: {
+    visibility: "public",
+    accessRule: "apply",
+    hint: "展示在发现广场，加入需管理员审批",
+  },
+  private_invite: {
+    visibility: "private",
+    accessRule: "invite",
+    hint: "不在广场展示，仅凭邀请码或邀请链接加入",
+  },
+};
+
+const LOCALE_TO_PRIMARY_LANG: Record<string, string> = {
+  "zh-CN": "zh-CN",
+  en: "en-US",
+  ja: "ja-JP",
+};
+
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+function buildAvatarGradient(primaryHex: string): string {
+  const matched = THEME_PALETTE.find((item) => item.hex.toLowerCase() === primaryHex.toLowerCase());
+  const secondary = matched?.accent2 ?? "#818CF8";
+  return `linear-gradient(135deg, ${primaryHex} 0%, ${secondary} 100%)`;
+}
 
 interface CreateCosmosDialogProps {
   open: boolean;
@@ -52,35 +109,52 @@ interface CreateCosmosDialogProps {
 }
 
 export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDialogProps) {
+  const { locale } = useI18n();
   const { client } = useMistoSdk();
   const setCosmosList = useSetAtom(cosmosListAtom);
   const setPersona = useSetAtom(personaAtom);
   const setToast = useSetAtom(toastAtom);
 
-  // AI 一句话填表
+  // 可选 AI 一句话帮填
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiFilling, setAiFilling] = useState(false);
-  const [aiBanner, setAiBanner] = useState("");
+  const [aiFilledHint, setAiFilledHint] = useState("");
   const aiAbortRef = useRef<AbortController | null>(null);
 
-  // 社群硬性配置表单
+  // 核心表单字段
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [visibility, setVisibility] = useState<"public" | "linkOnly" | "private">("public");
-  const [accessRule, setAccessRule] = useState<"open" | "apply" | "invite">("open");
+  const [spacePreset, setSpacePreset] = useState<SpaceAccessPreset>("public_open");
   const [topicCategoryId, setTopicCategoryId] = useState("");
   const [topicCategories, setTopicCategories] = useState<TopicCategory[]>([]);
-  const [primaryLanguage, setPrimaryLanguage] = useState("zh-CN");
-  const [themeColor, setThemeColor] = useState<string>(THEME_COLORS[0]);
+  const [themeColor, setThemeColor] = useState<string>(THEME_PALETTE[0].hex);
+  const [channelSeeds, setChannelSeeds] = useState<ChannelSeedItem[]>(DEFAULT_CHANNEL_SEEDS);
+
+  // Logo 上传与拖拽即时预览
   const [avatarUrl, setAvatarUrl] = useState("");
+  const [localAvatarPreview, setLocalAvatarPreview] = useState("");
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
-  const [channels, setChannels] = useState<DraftChannelItem[]>(DEFAULT_CHANNELS);
+  const [logoDragActive, setLogoDragActive] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const localObjectUrlsRef = useRef<string[]>([]);
 
-  // 打开弹窗时拉取后台启用的运营主题目录
+  const cleanupObjectUrls = () => {
+    for (const url of localObjectUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    localObjectUrlsRef.current = [];
+  };
+
+  useEffect(() => {
+    return () => {
+      cleanupObjectUrls();
+    };
+  }, []);
+
   useEffect(() => {
     if (!open || !client) return;
     let cancelled = false;
@@ -102,18 +176,20 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
   const resetForm = () => {
     aiAbortRef.current?.abort();
     aiAbortRef.current = null;
+    cleanupObjectUrls();
     setAiPrompt("");
     setAiFilling(false);
-    setAiBanner("");
+    setAiFilledHint("");
     setName("");
     setDescription("");
-    setVisibility("public");
-    setAccessRule("open");
+    setSpacePreset("public_open");
     setTopicCategoryId("");
-    setPrimaryLanguage("zh-CN");
-    setThemeColor(THEME_COLORS[0]);
+    setThemeColor(THEME_PALETTE[0].hex);
+    setChannelSeeds(DEFAULT_CHANNEL_SEEDS);
     setAvatarUrl("");
-    setChannels(DEFAULT_CHANNELS.map((c) => ({ ...c })));
+    setLocalAvatarPreview("");
+    setUploadingAvatar(false);
+    setLogoDragActive(false);
     setFormError("");
     setSubmitting(false);
   };
@@ -123,10 +199,24 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
     onClose();
   };
 
-  const handleUploadAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file || !client) return;
+  const processAvatarFile = async (file: File) => {
+    if (!file.type.startsWith("image/")) {
+      setToast("请选择 PNG、JPG 或 WebP 格式的图片");
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setToast("Logo 图片大小不能超过 8MB");
+      return;
+    }
+    const preview = URL.createObjectURL(file);
+    localObjectUrlsRef.current.push(preview);
+    setLocalAvatarPreview(preview);
+
+    if (!client) {
+      setAvatarUrl(preview);
+      return;
+    }
+
     setUploadingAvatar(true);
     try {
       const up = await client.attachment.uploadFile(file, {
@@ -138,13 +228,14 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
         up.url || up.previewUrl || (await client.attachment.getPreviewUrl(up.attachmentId));
       if (url) setAvatarUrl(url);
     } catch (err) {
-      setToast(err instanceof Error ? `头像上传失败：${err.message}` : "头像上传失败");
+      setLocalAvatarPreview("");
+      setAvatarUrl("");
+      setToast(err instanceof Error ? `Logo 上传失败：${err.message}` : "Logo 上传失败");
     } finally {
       setUploadingAvatar(false);
     }
   };
 
-  // AI 一句话自动规划并回填表单（不直接创建，交由用户审核后确认）
   const handleAiBootstrap = async () => {
     const prompt = aiPrompt.trim();
     if (!prompt) {
@@ -152,7 +243,7 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
       return;
     }
     if (!client) {
-      setFormError("请先登录后使用 AI 一键规划");
+      setFormError("请先登录后使用 AI 帮填");
       return;
     }
     aiAbortRef.current?.abort();
@@ -160,7 +251,7 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
     aiAbortRef.current = ctrl;
     setAiFilling(true);
     setFormError("");
-    setAiBanner("");
+    setAiFilledHint("");
 
     try {
       const res = await client.ai.bootstrapUniverse(prompt, {
@@ -170,7 +261,7 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
       if (ctrl.signal.aborted) return;
 
       const rawJson = res.structuredJson?.trim();
-      let filledSomething = false;
+      let filled = false;
 
       if (rawJson) {
         try {
@@ -182,7 +273,6 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
             desc?: string;
             visibility?: string;
             accessRule?: string;
-            primaryLanguage?: string;
             topicCategory?: string;
             topicCategoryId?: string;
             channels?: Array<Record<string, unknown>>;
@@ -197,24 +287,26 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
           const aiName = (parsed.name || parsed.communityName || parsed.title || "").trim();
           if (aiName) {
             setName(aiName.slice(0, 30));
-            filledSomething = true;
+            filled = true;
           }
           const aiDesc = (parsed.description || parsed.desc || "").trim();
           if (aiDesc) {
             setDescription(aiDesc.slice(0, 200));
-            filledSomething = true;
+            filled = true;
           }
 
-          if (parsed.visibility === "public" || parsed.visibility === "private" || parsed.visibility === "linkOnly") {
-            setVisibility(parsed.visibility);
+          if (parsed.visibility === "private" || parsed.accessRule === "invite") {
+            setSpacePreset("private_invite");
+          } else if (parsed.accessRule === "apply") {
+            setSpacePreset("public_apply");
+          } else if (parsed.visibility === "public") {
+            setSpacePreset("public_open");
           }
-          if (parsed.accessRule === "open" || parsed.accessRule === "apply" || parsed.accessRule === "invite") {
-            setAccessRule(parsed.accessRule);
-          }
-          if (parsed.primaryLanguage && LANGUAGE_OPTIONS.some((l) => l.value === parsed.primaryLanguage)) {
-            setPrimaryLanguage(parsed.primaryLanguage);
-          }
-          if (parsed.topicCategoryId && topicCategories.some((c) => c.categoryId === parsed.topicCategoryId)) {
+
+          if (
+            parsed.topicCategoryId &&
+            topicCategories.some((c) => c.categoryId === parsed.topicCategoryId)
+          ) {
             setTopicCategoryId(parsed.topicCategoryId);
           } else if (parsed.topicCategory) {
             const matched = topicCategories.find(
@@ -223,7 +315,7 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
             if (matched) setTopicCategoryId(matched.categoryId);
           }
 
-          const extracted: DraftChannelItem[] = [];
+          const extracted: ChannelSeedItem[] = [];
           const flat = parsed.channelStructure ?? parsed.channels ?? [];
           for (const item of flat) {
             const chName = String(item.channelName || item.name || "").trim();
@@ -232,7 +324,6 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
             const rawType = item.channelType ?? item.type ?? 0;
             const isVoice = rawType === 1 || String(rawType).toLowerCase().includes("voice");
             extracted.push({
-              id: `ai_ch_${extracted.length + 1}`,
               groupName: grpName,
               channelName: chName,
               channelType: isVoice ? 1 : 0,
@@ -247,7 +338,6 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
                 const rawType = ch.channelType ?? ch.type ?? 0;
                 const isVoice = rawType === 1 || String(rawType).toLowerCase().includes("voice");
                 extracted.push({
-                  id: `ai_ch_${extracted.length + 1}`,
                   groupName: grpName,
                   channelName: chName,
                   channelType: isVoice ? 1 : 0,
@@ -256,25 +346,23 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
             }
           }
           if (extracted.length > 0) {
-            setChannels(extracted.slice(0, 12));
-            filledSomething = true;
+            setChannelSeeds(ensureCompliantChannelSeeds(extracted));
+            filled = true;
           }
         } catch {
-          /* structuredJson 非标准 JSON 时回退用 fullText 填简介 */
+          /* structuredJson 非标准 JSON 时回退到 fullText */
         }
       }
 
-      if (!filledSomething) {
+      if (!filled) {
         if (!name.trim()) setName(prompt.slice(0, 18));
-        if (res.fullText?.trim()) {
-          setDescription(res.fullText.trim().slice(0, 200));
-        }
+        if (res.fullText?.trim()) setDescription(res.fullText.trim().slice(0, 200));
       }
 
-      setAiBanner("AI 已为你生成并填充社群名称、简介与初始频道，请检查修改后点击「确认创建」。");
+      setAiFilledHint("已为你填好名称与简介，核对无误后点击下方创建即可");
     } catch (err) {
       if (ctrl.signal.aborted) return;
-      setFormError(err instanceof Error ? `AI 规划失败：${err.message}` : "AI 规划服务暂不可用，请手动填写");
+      setFormError(err instanceof Error ? `AI 规划失败：${err.message}` : "AI 服务暂不可用，请直接填写");
     } finally {
       if (aiAbortRef.current === ctrl) {
         aiAbortRef.current = null;
@@ -284,38 +372,18 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
   };
 
   const handleConfirmCreate = async () => {
-    if (submitting || aiFilling) return;
+    if (submitting || aiFilling || uploadingAvatar) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
       setFormError("请填写社群名称");
       return;
     }
-    const validChannels = channels
-      .map((c) => ({
-        groupName: c.groupName.trim() || "交流频道",
-        channelName: c.channelName.trim(),
-        channelType: c.channelType,
-      }))
-      .filter((c) => c.channelName.length > 0);
-
-    if (validChannels.length === 0) {
-      setFormError("请至少保留 1 个初始频道");
-      return;
-    }
-
-    // 服务端约定每个社群至少有 1 个文字频道和 1 个语音频道；这里提前拦住，
-    // 避免建出“没有语音频道”的社群后，语音页把文字频道当成语音房。
-    if (!validChannels.some((c) => c.channelType === 0)) {
-      setFormError("请至少保留 1 个文字频道");
-      return;
-    }
-    if (!validChannels.some((c) => c.channelType === 1)) {
-      setFormError("请至少保留 1 个语音频道，否则语音房无法进房与开麦");
-      return;
-    }
 
     setFormError("");
     const trimmedDesc = description.trim() || "由 Misto 创建的专属兴趣空间";
+    const { visibility, accessRule } = SPACE_PRESET_MAP[spacePreset];
+    const validChannels = ensureCompliantChannelSeeds(channelSeeds);
+    const primaryLanguage = LOCALE_TO_PRIMARY_LANG[locale] || "zh-CN";
 
     if (client) {
       setSubmitting(true);
@@ -327,17 +395,21 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
           visibility,
           accessRule,
           primaryLanguage,
-          ...(topicCategoryId ? { topicCategoryId } : {}),
+          ...(visibility === "public" && topicCategoryId ? { topicCategoryId } : {}),
           appearance: { themeColor },
           channelStructure: validChannels,
         });
         const mapped = mapCommunityToCosmos(created, true, 0);
-        setCosmosList((prev) => [mapped, ...prev]);
+        const enriched = {
+          ...mapped,
+          avatarUrl: mapped.avatarUrl || avatarUrl || undefined,
+        };
+        setCosmosList((prev) => [enriched, ...prev]);
         setPersona("owner");
         resetForm();
         onClose();
-        onCreated(mapped.key);
-        setToast(`社群「${mapped.name}」创建成功`);
+        onCreated(enriched.key);
+        setToast(`社群「${enriched.name}」创建成功`);
       } catch (err) {
         setFormError(err instanceof Error ? `创建失败：${err.message}` : "创建社群失败，请稍后重试");
       } finally {
@@ -346,7 +418,6 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
       return;
     }
 
-    // 离线预览降级
     const key = `custom_${Date.now()}`;
     setCosmosList((prev) => [
       {
@@ -356,7 +427,7 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
         avatar: Array.from(trimmedName)[0] || "社",
         avatarUrl: avatarUrl || undefined,
         themeColor,
-        gradient: `linear-gradient(135deg, ${themeColor}, #F472B6)`,
+        gradient: buildAvatarGradient(themeColor),
         vis: visibility === "private" ? "私密" : "公开",
         accessRule,
         members: 1,
@@ -375,13 +446,17 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
     setToast(`已创建社群「${trimmedName}」`);
   };
 
+  const displayAvatarSrc = localAvatarPreview || avatarUrl;
+  const monogramChar = Array.from(name.trim())[0] || "";
+
   return (
     <Dialog
       open={open}
       onClose={handleClose}
       title="创建新社群"
-      subtitle="可先用 AI 一句话自动规划并填表，核对硬性配置后确认创建"
-      size="lg"
+      subtitle="上传专属 Logo 并填写名称，默认频道与权限将按规范自动初始化"
+      size="md"
+      bodyClassName="gap-4 px-5 py-5"
       footer={
         <div className="flex w-full items-center justify-end gap-2">
           <Button variant="glass" onClick={handleClose}>
@@ -392,329 +467,296 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
             disabled={submitting || aiFilling || uploadingAvatar}
             onClick={() => void handleConfirmCreate()}
           >
-            {submitting ? "创建中…" : "确认创建"}
+            {submitting ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>创建中…</span>
+              </>
+            ) : (
+              "立即创建"
+            )}
           </Button>
         </div>
       }
     >
-      <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1 text-xs">
-        {/* 1. AI 一句话自动填表区 */}
-        {featureFlags.enableAi && (
-          <div className="space-y-2 rounded-[12px] border border-[var(--e-ai-border)] [background:var(--e-ai-soft)] p-3">
-            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--e-ai)]">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>AI 一句话规划填表（生成后可自由修改）</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={aiPrompt}
-                onChange={(e) => setAiPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === "Enter" && aiPrompt.trim() && !aiFilling) {
-                    e.preventDefault();
-                    void handleAiBootstrap();
-                  }
-                }}
-                placeholder="例如：做一个周末露营同好社群，用来约活动、分享装备攻略和开语音复盘…"
-                className="h-9 min-w-0 flex-1 rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-3 text-[12.5px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)]"
+      {/* 1. 干净独立的 Logo 拖拽/上传区 + 品牌主色（无叠层、无遮挡） */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!logoDragActive) setLogoDragActive(true);
+        }}
+        onDragLeave={() => setLogoDragActive(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setLogoDragActive(false);
+          const file = e.dataTransfer.files?.[0];
+          if (file) void processAvatarFile(file);
+        }}
+        className={`flex items-center gap-4 rounded-[14px] border p-3.5 transition ${
+          logoDragActive
+            ? "border-[var(--e-accent)] bg-[var(--e-active)]"
+            : "border-[var(--e-border)] bg-[var(--e-bg)]/55"
+        }`}
+      >
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            disabled={uploadingAvatar}
+            onClick={() => avatarInputRef.current?.click()}
+            aria-label="上传社群 Logo"
+            title="点击或拖拽图片上传社群 Logo"
+            className="group relative flex h-[72px] w-[72px] cursor-pointer items-center justify-center overflow-hidden rounded-[18px] text-white shadow-sm ring-2 ring-[var(--e-surface)] transition hover:scale-[1.02] disabled:cursor-wait"
+            style={
+              displayAvatarSrc ? undefined : { background: buildAvatarGradient(themeColor) }
+            }
+          >
+            {displayAvatarSrc ? (
+              <img
+                src={displayAvatarSrc}
+                alt="社群 Logo 预览"
+                className="h-full w-full object-cover"
               />
-              <Button
-                variant="ai"
-                size="sm"
-                disabled={aiFilling || !aiPrompt.trim()}
-                onClick={() => void handleAiBootstrap()}
-                className="h-9 shrink-0"
-              >
-                {aiFilling ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>规划中…</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>AI 填表</span>
-                  </>
-                )}
-              </Button>
-            </div>
-            {aiBanner && (
-              <p className="text-[11.5px] font-medium text-[var(--e-accent)]">{aiBanner}</p>
-            )}
-          </div>
-        )}
-
-        {/* 2. 基础信息：头像 + 名称 + 简介 + 主题色 */}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[auto_1fr]">
-          <div className="flex flex-col items-center gap-1.5">
-            <button
-              type="button"
-              disabled={!client || uploadingAvatar}
-              onClick={() => avatarInputRef.current?.click()}
-              title="上传社群头像（选填）"
-              className="relative flex h-16 w-16 cursor-pointer items-center justify-center overflow-hidden rounded-[16px] border border-[var(--e-border-strong)] text-white shadow-sm transition hover:opacity-90 disabled:cursor-default"
-              style={{ backgroundColor: themeColor }}
-            >
-              {avatarUrl ? (
-                <img src={avatarUrl} alt="社群头像" className="h-full w-full object-cover" />
-              ) : (
-                <span className="text-lg font-bold">
-                  {Array.from(name.trim())[0] || <ImagePlus className="h-5 w-5" />}
-                </span>
-              )}
-            </button>
-            <span className="text-[10.5px] text-[var(--e-muted)]">
-              {uploadingAvatar ? "上传中…" : "社群头像"}
-            </span>
-            <input
-              ref={avatarInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => void handleUploadAvatar(e)}
-            />
-          </div>
-
-          <div className="space-y-2.5">
-            <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-[var(--e-ink2)]">
-                社群名称 <span className="text-[var(--e-danger)]">*</span>
-              </label>
-              <input
-                type="text"
-                maxLength={30}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="填写社群名称（必填，最多 30 字）"
-                className="h-9 w-full rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-bg)] px-3 text-[13px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-[var(--e-ink2)]">
-                社群简介
-              </label>
-              <textarea
-                rows={2}
-                maxLength={200}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="一句话介绍社群定位、讨论主题或加入欢迎语…"
-                className="w-full resize-none rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-bg)] px-3 py-2 text-[12.5px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)]"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* 3. 硬性访问与发现配置：可见性 / 加入方式 / 运营主题 / 主要语言 / 主题色 */}
-        <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-[var(--e-border)] bg-[var(--e-subtle)] p-3 sm:grid-cols-2">
-          <div>
-            <div className="mb-1.5 text-[11.5px] font-medium text-[var(--e-ink2)]">
-              社群可见性
-            </div>
-            <SegmentedControl<"public" | "linkOnly" | "private">
-              value={visibility}
-              options={[
-                { value: "public", label: "公开" },
-                { value: "linkOnly", label: "仅链接" },
-                { value: "private", label: "私密" },
-              ]}
-              onChange={setVisibility}
-            />
-          </div>
-
-          <div>
-            <div className="mb-1.5 text-[11.5px] font-medium text-[var(--e-ink2)]">
-              加入方式
-            </div>
-            <SegmentedControl<"open" | "apply" | "invite">
-              value={accessRule}
-              options={[
-                { value: "open", label: "自由加入" },
-                { value: "apply", label: "需审批" },
-                { value: "invite", label: "仅邀请" },
-              ]}
-              onChange={setAccessRule}
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-[11.5px] font-medium text-[var(--e-ink2)]">
-              主题分类
-            </label>
-            <select
-              value={topicCategoryId}
-              onChange={(e) => setTopicCategoryId(e.target.value)}
-              className="h-9 w-full rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-2.5 text-[12.5px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)]"
-            >
-              <option value="">暂不分类</option>
-              {topicCategories.map((cat) => (
-                <option key={cat.categoryId} value={cat.categoryId}>
-                  {cat.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-[11.5px] font-medium text-[var(--e-ink2)]">
-              主要语言
-            </label>
-            <select
-              value={primaryLanguage}
-              onChange={(e) => setPrimaryLanguage(e.target.value)}
-              className="h-9 w-full rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-2.5 text-[12.5px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)]"
-            >
-              {LANGUAGE_OPTIONS.map((lang) => (
-                <option key={lang.value} value={lang.value}>
-                  {lang.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sm:col-span-2 flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[11.5px] font-medium text-[var(--e-ink2)]">主题色</span>
-            <div className="flex items-center gap-2">
-              {THEME_COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  onClick={() => setThemeColor(c)}
-                  aria-label={`选择主题色 ${c}`}
-                  className={`h-5 w-5 cursor-pointer rounded-full transition ${
-                    themeColor === c ? "ring-2 ring-[var(--e-ink)] ring-offset-2 ring-offset-[var(--e-subtle)]" : "opacity-80 hover:opacity-100"
-                  }`}
-                  style={{ backgroundColor: c }}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* 4. 初始频道结构审核与编辑 */}
-        <div className="space-y-2 rounded-[12px] border border-[var(--e-border)] bg-[var(--e-subtle)] p-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[11.5px] font-semibold text-[var(--e-ink)]">
-              初始频道结构（{channels.length}）
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                setChannels((prev) => [
-                  ...prev,
-                  {
-                    id: `ch_${Date.now()}`,
-                    groupName: prev[prev.length - 1]?.groupName || "交流频道",
-                    channelName: "",
-                    channelType: 0,
-                  },
-                ])
-              }
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-2 py-1 text-[11px] font-medium text-[var(--e-ink2)] hover:border-[var(--e-accent)] hover:text-[var(--e-accent)]"
-            >
-              <Plus className="h-3 w-3" />
-              <span>添加频道</span>
-            </button>
-          </div>
-
-          <div className="space-y-1.5">
-            {channels.map((ch) => (
-              <div key={ch.id} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={ch.groupName}
-                  onChange={(e) =>
-                    setChannels((prev) =>
-                      prev.map((item) =>
-                        item.id === ch.id ? { ...item, groupName: e.target.value } : item,
-                      ),
-                    )
-                  }
-                  placeholder="分组名"
-                  className="h-8 w-24 shrink-0 rounded-lg border border-[var(--e-border)] bg-[var(--e-surface)] px-2 text-[12px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)] sm:w-28"
-                />
-                <input
-                  type="text"
-                  value={ch.channelName}
-                  onChange={(e) =>
-                    setChannels((prev) =>
-                      prev.map((item) =>
-                        item.id === ch.id ? { ...item, channelName: e.target.value } : item,
-                      ),
-                    )
-                  }
-                  placeholder="频道名称"
-                  className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--e-border)] bg-[var(--e-surface)] px-2.5 text-[12px] text-[var(--e-ink)] outline-none focus:border-[var(--e-accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={
-                    channels.filter((item) => item.channelType === ch.channelType).length <= 1
-                  }
-                  onClick={() =>
-                    setChannels((prev) =>
-                      prev.map((item) =>
-                        item.id === ch.id
-                          ? { ...item, channelType: item.channelType === 1 ? 0 : 1 }
-                          : item,
-                      ),
-                    )
-                  }
-                  title={
-                    channels.filter((item) => item.channelType === ch.channelType).length <= 1
-                      ? ch.channelType === 1
-                        ? "至少保留 1 个语音频道"
-                        : "至少保留 1 个文字频道"
-                      : "切换文字/语音频道"
-                  }
-                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--e-border)] bg-[var(--e-surface)] px-2 text-[11px] text-[var(--e-ink2)] hover:border-[var(--e-accent)] disabled:cursor-not-allowed disabled:opacity-35"
-                >
-                  {ch.channelType === 1 ? (
-                    <>
-                      <Mic className="h-3 w-3 text-[var(--e-accent)]" />
-                      <span>语音</span>
-                    </>
-                  ) : (
-                    <>
-                      <Hash className="h-3 w-3 text-[var(--e-muted)]" />
-                      <span>文字</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    channels.length <= 1 ||
-                    channels.filter((item) => item.channelType === ch.channelType).length <= 1
-                  }
-                  onClick={() =>
-                    setChannels((prev) => prev.filter((item) => item.id !== ch.id))
-                  }
-                  aria-label="删除频道"
-                  title={
-                    channels.filter((item) => item.channelType === ch.channelType).length <= 1
-                      ? ch.channelType === 1
-                        ? "至少保留 1 个语音频道"
-                        : "至少保留 1 个文字频道"
-                      : "删除频道"
-                  }
-                  className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--e-muted)] hover:bg-[var(--e-danger-soft)] hover:text-[var(--e-danger)] disabled:opacity-35"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+            ) : monogramChar ? (
+              <>
+                <span className="pointer-events-none absolute inset-1.5 rounded-[13px] border border-dashed border-white/40" />
+                <span className="text-[25px] font-bold tracking-tight">{monogramChar}</span>
+              </>
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-1">
+                <span className="pointer-events-none absolute inset-1.5 rounded-[13px] border border-dashed border-white/55" />
+                <ImagePlus className="h-5 w-5 text-white/95" />
+                <span className="text-[10px] font-medium tracking-wide text-white/90">LOGO</span>
               </div>
-            ))}
-          </div>
+            )}
+
+            {!uploadingAvatar && (
+              <span className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/45 opacity-0 backdrop-blur-[2px] transition-opacity group-hover:opacity-100">
+                <Camera className="h-4 w-4 text-white" />
+                <span className="text-[10.5px] font-medium text-white">
+                  {displayAvatarSrc ? "更换" : "上传"}
+                </span>
+              </span>
+            )}
+
+            {uploadingAvatar && (
+              <span className="absolute inset-0 flex items-center justify-center bg-black/45 backdrop-blur-[2px]">
+                <Loader2 className="h-5 w-5 animate-spin text-white" />
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={uploadingAvatar}
+            onClick={() => avatarInputRef.current?.click()}
+            tabIndex={-1}
+            aria-hidden="true"
+            className="absolute -right-1 -bottom-1 inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--e-border-strong)] bg-[var(--e-surface)] text-[var(--e-ink2)] shadow-xs transition hover:border-[var(--e-accent)] hover:text-[var(--e-accent)]"
+          >
+            <Camera className="h-3 w-3" />
+          </button>
+
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void processAvatarFile(file);
+            }}
+          />
         </div>
 
-        {formError && (
-          <p className="rounded-lg border border-[var(--e-danger)]/25 bg-[var(--e-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--e-danger)]">
-            {formError}
-          </p>
-        )}
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] font-semibold text-[var(--e-ink)]">社群 Logo</span>
+              <span className="text-[11px] text-[var(--e-muted)]">
+                {logoDragActive ? "松开即可上传" : "1:1 方形，可拖拽图片"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={uploadingAvatar}
+                onClick={() => avatarInputRef.current?.click()}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[7px] border border-[var(--e-accent)]/30 bg-[var(--e-active)] px-2.5 text-[11.5px] font-medium text-[var(--e-accent)] transition hover:border-[var(--e-accent)]/60 disabled:opacity-50"
+              >
+                <Upload className="h-3 w-3" />
+                <span>
+                  {uploadingAvatar ? "上传中…" : displayAvatarSrc ? "更换" : "上传图片"}
+                </span>
+              </button>
+              {displayAvatarSrc && !uploadingAvatar && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAvatarUrl("");
+                    setLocalAvatarPreview("");
+                  }}
+                  className="inline-flex h-7 cursor-pointer items-center rounded-[7px] border border-[var(--e-border)] bg-[var(--e-surface)] px-2 text-[11.5px] text-[var(--e-muted)] transition hover:text-[var(--e-danger)]"
+                >
+                  移除
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 主题色圆点行（未传图时作为首字徽章配色） */}
+          <div className="flex items-center gap-2 pt-0.5">
+            <span className="text-[11px] text-[var(--e-muted)]">主题色</span>
+            <div className="flex items-center gap-1.5">
+              {THEME_PALETTE.map((swatch) => {
+                const active = themeColor.toLowerCase() === swatch.hex.toLowerCase();
+                return (
+                  <button
+                    key={swatch.hex}
+                    type="button"
+                    onClick={() => setThemeColor(swatch.hex)}
+                    title={swatch.label}
+                    aria-label={`主题色：${swatch.label}`}
+                    className={`flex h-5 w-5 cursor-pointer items-center justify-center rounded-full transition ${
+                      active
+                        ? "ring-2 ring-[var(--e-ink)]/75 ring-offset-1 ring-offset-[var(--e-surface)]"
+                        : "opacity-75 hover:opacity-100"
+                    }`}
+                    style={{ backgroundColor: swatch.hex }}
+                  >
+                    {active && <Check className="h-2.5 w-2.5 text-white" strokeWidth={2.8} />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </div>
+
+      {/* 2. 可选一句话 AI 帮填（单行极简，不喧宾夺主） */}
+      {featureFlags.enableAi && (
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2 rounded-[10px] border border-[var(--e-ai-border)] [background:var(--e-ai-soft)] p-1.5 pl-3">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--e-ai)]" />
+            <input
+              type="text"
+              value={aiPrompt}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter" && aiPrompt.trim() && !aiFilling) {
+                  e.preventDefault();
+                  void handleAiBootstrap();
+                }
+              }}
+              placeholder="选填：输入一句话主题（如周末露营同好），让 AI 自动帮你起名写简介…"
+              className="h-7.5 min-w-0 flex-1 bg-transparent text-[12.5px] text-[var(--e-ink)] outline-none placeholder:text-[var(--e-muted)]"
+            />
+            <Button
+              variant="ai"
+              size="sm"
+              disabled={aiFilling || !aiPrompt.trim()}
+              onClick={() => void handleAiBootstrap()}
+              className="h-7.5 shrink-0 px-2.5 text-[11.5px]"
+            >
+              {aiFilling ? (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>生成中</span>
+                </>
+              ) : (
+                "AI 帮填"
+              )}
+            </Button>
+          </div>
+          {aiFilledHint && (
+            <p className="px-1 text-[11px] font-medium text-[var(--e-accent)]">{aiFilledHint}</p>
+          )}
+        </div>
+      )}
+
+      {/* 3. 社群名称 & 简介 */}
+      <div className="space-y-3">
+        <div>
+          <div className="mb-1.5 flex items-center justify-between">
+            <label className="text-[12.5px] font-semibold text-[var(--e-ink)]">
+              社群名称 <span className="text-[var(--e-danger)]">*</span>
+            </label>
+            <span className="text-[11px] tabular-nums text-[var(--e-muted)]">{name.length}/30</span>
+          </div>
+          <input
+            type="text"
+            maxLength={30}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="给你的社群起个名字"
+            className="h-10 w-full rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-3.5 text-[13.5px] text-[var(--e-ink)] outline-none transition focus:border-[var(--e-accent)] focus:ring-3 focus:ring-[var(--e-accent)]/12"
+          />
+        </div>
+
+        <div>
+          <div className="mb-1.5 flex items-center justify-between">
+            <label className="text-[12.5px] font-semibold text-[var(--e-ink)]">社群简介</label>
+            <span className="text-[11px] tabular-nums text-[var(--e-muted)]">
+              {description.length}/200
+            </span>
+          </div>
+          <textarea
+            rows={2}
+            maxLength={200}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="选填：简单介绍这里的讨论主题或欢迎语…"
+            className="w-full resize-none rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-3.5 py-2 text-[13px] leading-relaxed text-[var(--e-ink)] outline-none transition focus:border-[var(--e-accent)] focus:ring-3 focus:ring-[var(--e-accent)]/12"
+          />
+        </div>
+      </div>
+
+      {/* 4. 极简三选一加入规则（合并繁琐的可见性/加入方式矩阵） */}
+      <div className="space-y-1.5">
+        <label className="block text-[12.5px] font-semibold text-[var(--e-ink)]">加入权限</label>
+        <SegmentedControl<SpaceAccessPreset>
+          value={spacePreset}
+          options={[
+            { value: "public_open", label: "公开自由加入" },
+            { value: "public_apply", label: "公开需审批" },
+            { value: "private_invite", label: "私密仅邀请" },
+          ]}
+          onChange={setSpacePreset}
+          className="flex w-full [&>button]:flex-1"
+        />
+        <p className="text-[11.5px] text-[var(--e-muted)]">
+          {SPACE_PRESET_MAP[spacePreset].hint}
+        </p>
+      </div>
+
+      {/* 仅公开社群且后台配置了分类时展示一行可选分类 */}
+      {spacePreset !== "private_invite" && topicCategories.length > 0 && (
+        <div className="flex items-center justify-between gap-3">
+          <label className="shrink-0 text-[12.5px] font-medium text-[var(--e-ink2)]">
+            广场分类（选填）
+          </label>
+          <select
+            value={topicCategoryId}
+            onChange={(e) => setTopicCategoryId(e.target.value)}
+            className="h-9 max-w-[240px] flex-1 rounded-[9px] border border-[var(--e-border-strong)] bg-[var(--e-surface)] px-3 text-[12.5px] text-[var(--e-ink)] outline-none transition focus:border-[var(--e-accent)]"
+          >
+            <option value="">暂不分类</option>
+            {topicCategories.map((cat) => (
+              <option key={cat.categoryId} value={cat.categoryId}>
+                {cat.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {formError && (
+        <p className="rounded-[9px] border border-[var(--e-danger)]/25 bg-[var(--e-danger-soft)] px-3 py-2 text-[12px] font-medium text-[var(--e-danger)]">
+          {formError}
+        </p>
+      )}
     </Dialog>
   );
 }

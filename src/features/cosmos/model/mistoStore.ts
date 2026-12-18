@@ -47,6 +47,8 @@ export interface ChannelMessage {
   time: string;
   text: string;
   quote?: string | null;
+  /** 被引用原消息 ID（优先 serverMsgId），用于点击引用条精准跳转定位 */
+  replyToId?: string;
   translation?: string | null;
   hideTrans?: boolean;
   isImage?: boolean;
@@ -125,6 +127,10 @@ export interface DmMessage {
   sentAtMs?: number;
   from: "me" | "peer";
   text: string;
+  /** 引用摘要快照 */
+  quote?: string | null;
+  /** 被引用原消息 ID（优先 serverMsgId），用于点击引用条精准跳转定位 */
+  replyToId?: string;
   /** 标准 IMAGE 消息原图地址（密文或明文） */
   imageUrl?: string;
   /** 标准 IMAGE 消息缩略图地址 */
@@ -231,6 +237,8 @@ export const channelGroupsAtom = atom<ChannelGroup[]>([]);
 export const channelsAtom = atom<CosmosChannel[]>([]);
 export const activeChannelIdAtom = atom<string>("");
 export const channelMessagesAtom = atom<ChannelMessage[]>([]);
+/** 标记当前 channelMessagesAtom 真实归属的频道 ID，切换中或未就绪时为空字符串，防止跨频道串数据。 */
+export const channelMessagesOwnerIdAtom = atom<string>("");
 export const channelHasMoreHistoryAtom = atom<boolean>(false);
 
 export const forumPostsAtom = atom<ForumPost[]>([]);

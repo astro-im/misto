@@ -1,25 +1,18 @@
 "use client";
 /** 刷新与首屏同步骨架图：完整还原顶部导航、左侧频道栏、中间主工作区与右侧成员栏布局，避免白屏闪烁。 */
+import { AmbientBackdrop } from "@/shared/ui/AmbientBackdrop";
 
 export function MistoShellSkeleton() {
   return (
     <div
       aria-busy="true"
       aria-label="正在恢复会话与同步社群数据"
-      className="relative flex h-screen flex-col overflow-hidden bg-[var(--e-bg)] text-[var(--e-ink)]"
+      className="relative flex h-dvh flex-col overflow-clip bg-[var(--e-bg)] text-[var(--e-ink)]"
     >
-      {/* 晨雾双柔光晕 */}
-      <div
-        className="pointer-events-none absolute -top-24 right-8 h-[560px] w-[560px] rounded-full opacity-80 blur-2xl"
-        style={{ background: "var(--e-aura-1)" }}
-      />
-      <div
-        className="pointer-events-none absolute -bottom-28 left-1/5 h-[500px] w-[500px] rounded-full opacity-75 blur-2xl"
-        style={{ background: "var(--e-aura-2)" }}
-      />
+      <AmbientBackdrop mode="contained" />
 
       {/* 顶部极简导航骨架 */}
-      <header className="relative z-20 flex h-16 shrink-0 items-center justify-between gap-3 border-b border-[var(--e-border)] bg-[var(--e-glass)] px-4 backdrop-blur-xl sm:px-6 md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+      <header className="relative z-20 flex h-16 shrink-0 items-center justify-between gap-3 border-b border-[var(--e-border)] bg-[var(--e-header-glass)] px-4 shadow-[0_1px_2px_rgba(16,22,48,0.03)] backdrop-blur-2xl sm:px-6 md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
         <div className="flex items-center gap-2.5">
           <span className="misto-orb h-7 w-7 shrink-0 rounded-full opacity-85" />
           <div className="hidden h-4 w-14 animate-pulse rounded-md bg-[var(--e-subtle)] sm:block" />
@@ -43,9 +36,9 @@ export function MistoShellSkeleton() {
       </header>
 
       {/* 主工作区三栏骨架 */}
-      <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 gap-4 p-4 sm:p-5">
+      <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 gap-4 p-4 sm:px-6">
         {/* 左侧频道目录骨架 */}
-        <aside className="hidden w-[228px] shrink-0 flex-col gap-4 rounded-[20px] border border-[var(--e-border)] bg-[var(--e-glass)] p-4 backdrop-blur-xl md:flex">
+        <aside className="hidden w-[228px] shrink-0 flex-col gap-4 rounded-[20px] border border-[var(--e-border)] bg-[var(--e-rail-glass)] p-3.5 shadow-[var(--e-rail-shadow)] backdrop-blur-xl md:flex">
           <div className="h-8 w-full animate-pulse rounded-[10px] bg-[var(--e-subtle)]" />
           <div className="space-y-2.5">
             <div className="h-3 w-20 animate-pulse rounded bg-[var(--e-subtle)]" />
@@ -100,7 +93,7 @@ export function MistoShellSkeleton() {
         </section>
 
         {/* 右侧成员栏骨架 */}
-        <aside className="hidden w-[220px] shrink-0 flex-col gap-3 rounded-[20px] border border-[var(--e-border)] bg-[var(--e-glass)] p-4 backdrop-blur-xl lg:flex">
+        <aside className="hidden w-[220px] shrink-0 flex-col gap-3 rounded-[20px] border border-[var(--e-border)] bg-[var(--e-rail-glass)] p-4 shadow-[var(--e-rail-shadow)] backdrop-blur-xl lg:flex">
           <div className="h-3.5 w-24 animate-pulse rounded bg-[var(--e-subtle)]" />
           {[0, 1, 2, 3, 4].map((idx) => (
             <div key={idx} className="flex items-center gap-2.5 py-1">

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
 import { Button } from "@/shared/ui/Button";
+import { getClipboardImageFiles } from "@/shared/lib/clipboardImage";
 import { ArticleBodyRenderer } from "./ArticleBodyRenderer";
 
 interface RichArticleEditorProps {
@@ -138,11 +139,7 @@ export function RichArticleEditor({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageFiles = items
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-      .map((item) => item.getAsFile())
-      .filter((f): f is File => Boolean(f));
+    const imageFiles = getClipboardImageFiles(e.clipboardData);
     if (imageFiles.length > 0) {
       e.preventDefault();
       void uploadAndInsertImages(imageFiles);

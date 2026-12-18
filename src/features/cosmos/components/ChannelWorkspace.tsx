@@ -7,6 +7,7 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
+  CornerUpLeft,
   FileText,
   Hash,
   Heart,
@@ -33,6 +34,7 @@ import {
   channelGroupsAtom,
   channelHasMoreHistoryAtom,
   channelMessagesAtom,
+  channelMessagesOwnerIdAtom,
   channelsAtom,
   cosmosListAtom,
   cosmosMembersAtom,
@@ -53,9 +55,21 @@ import {
 } from "../permissions";
 import { describeMemberDmDenial } from "../memberPolicy";
 import { pickVisibleChannel } from "../channelSelection";
+import {
+  createCommunityMemberChangeDebouncer,
+  partitionMembersByPresence,
+} from "../communityPresence";
 import { activeSpaceTabAtom, drawerAtom, localeAtom } from "@/shared/state/appAtoms";
 import { useMistoT } from "@/shared/i18n/messages";
 import { BACK_PRIORITY, useBackLayer } from "@/shared/lib/backNavigation";
+import { formatMessagePreview } from "@/shared/lib/formatMessagePreview";
+import {
+  findQuotedTargetMessage,
+  formatReplyQuoteLabel,
+  REPLY_CONV_TYPE_CHANNEL,
+  scrollChildIntoContainerCenter,
+  type ReplyTargetDraft,
+} from "@/shared/lib/messageReply";
 import { useConversationDraft } from "@/shared/lib/useConversationDraft";
 import { featureFlags } from "@/shared/config/features";
 import { Button } from "@/shared/ui/Button";
@@ -78,9 +92,15 @@ import {
   resolveChatAttachmentSeq,
   resolveUserProfiles,
   syncChannelHistory,
+  syncCommunityMembersAndOnline,
 } from "@/adapters/sdk/mistoSdkSync";
 import { resolveChatImageAttachment } from "@/shared/lib/chatImage";
 import { useVoiceRoom } from "@/features/voice/model/VoiceRoomProvider";
+import type { AiPanelRequest } from "@/shared/state/appAtoms";
+import {
+  buildAiTurnsFromMessages,
+  canReuseLocalChannelMessages,
+} from "@/features/ai/aiChannelContext";
 
 export function ChannelWorkspace({
   onOpenReport,
@@ -88,7 +108,7 @@ export function ChannelWorkspace({
   onOpenManageChannels,
 }: {
   onOpenReport: (target: ReportTarget) => void;
-  onOpenAi: (prefill?: string) => void;
+  onOpenAi: (request: Omit<AiPanelRequest, "nonce">) => void;
   onOpenManageChannels?: () => void;
 }) {
   const { client, user } = useMistoSdk();
@@ -101,6 +121,7 @@ export function ChannelWorkspace({
   const [cosmosList, setCosmosList] = useAtom(cosmosListAtom);
   const [joiningCosmos, setJoiningCosmos] = useState(false);
   const [messages, setMessages] = useAtom(channelMessagesAtom);
+  const [messagesOwnerId] = useAtom(channelMessagesOwnerIdAtom);
   const [hasMoreHistory, setHasMoreHistory] = useAtom(channelHasMoreHistoryAtom);
   const [forumPosts] = useAtom(forumPostsAtom);
   const [members, setMembers] = useAtom(cosmosMembersAtom);
@@ -120,6 +141,10 @@ export function ChannelWorkspace({
   const [chSearch, setChSearch] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [rightRail, setRightRail] = useState<"members" | "posts" | null>(null);
+  const [memberSearch, setMemberSearch] = useState("");
+  const [debouncedMemberSearch, setDebouncedMemberSearch] = useState("");
+  const [searchedRailMembers, setSearchedRailMembers] = useState<CosmosMember[] | null>(null);
+  const [railMembersLoading, setRailMembersLoading] = useState(false);
   const [dismissedPostStrip, setDismissedPostStrip] = useState<Record<string, boolean>>({});
   const [safetyBannerVisible, setSafetyBannerVisible] = useState(true);
   const [mobileChannelsOpen, setMobileChannelsOpen] = useState(false);
@@ -133,7 +158,13 @@ export function ChannelWorkspace({
   >(new Map());
   const localChannelImageUrlsRef = useRef<Map<string, string>>(new Map());
   const msgListRef = useRef<HTMLDivElement | null>(null);
+  const msgContentRef = useRef<HTMLDivElement | null>(null);
   const skipAutoScrollRef = useRef(false);
+  const prevChannelScrollKeyRef = useRef<string>("");
+  const channelStickToBottomUntilRef = useRef<number>(0);
+  const stickToBottomRef = useRef<boolean>(true);
+  const userScrolledChannelRef = useRef<boolean>(false);
+  const hasInitialRenderedForChannelRef = useRef<boolean>(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [remoteSearchHits, setRemoteSearchHits] = useState<
@@ -161,14 +192,71 @@ export function ChannelWorkspace({
     friendRequested: false,
   });
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const lastChannelMsgId =
+    messages.length > 0 ? messages[messages.length - 1]?.id ?? "" : "";
+
+  // 未被用户主动上滑打断前（含异步拉取首屏历史、加密图片解密展开高度），任何消息流内容区高度变化均通过 ResizeObserver 钉死最底部（不触碰外层容器）
+  useEffect(() => {
+    const contentEl = msgContentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const listEl = msgListRef.current;
+      if (!listEl || skipAutoScrollRef.current) return;
+      if (stickToBottomRef.current || Date.now() < channelStickToBottomUntilRef.current) {
+        listEl.scrollTop = listEl.scrollHeight;
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [activeCosmosKey, activeId]);
 
   useEffect(() => {
+    const el = msgListRef.current;
+    if (!el) return;
     if (skipAutoScrollRef.current) {
       skipAutoScrollRef.current = false;
       return;
     }
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, activeId]);
+    const scrollKey = `${activeCosmosKey}:${activeId}`;
+    const isEnteringChannel = prevChannelScrollKeyRef.current !== scrollKey;
+    if (isEnteringChannel) {
+      prevChannelScrollKeyRef.current = scrollKey;
+      stickToBottomRef.current = true;
+      userScrolledChannelRef.current = false;
+      hasInitialRenderedForChannelRef.current = messages.length > 0;
+      channelStickToBottomUntilRef.current = Date.now() + 2500;
+    }
+    const isFirstBatchRender =
+      !hasInitialRenderedForChannelRef.current && messages.length > 0;
+    if (isFirstBatchRender) {
+      hasInitialRenderedForChannelRef.current = true;
+      stickToBottomRef.current = true;
+      channelStickToBottomUntilRef.current = Date.now() + 2500;
+    }
+    const shouldSnapInstant =
+      isEnteringChannel ||
+      isFirstBatchRender ||
+      Date.now() < channelStickToBottomUntilRef.current;
+
+    if (shouldSnapInstant) {
+      el.scrollTop = el.scrollHeight;
+    }
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (shouldSnapInstant) {
+        el.scrollTop = el.scrollHeight;
+        raf2 = window.requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+      } else if (stickToBottomRef.current) {
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [activeCosmosKey, activeId, messages.length, lastChannelMsgId]);
 
   const loadOlderHistory = async () => {
     if (!client || !user || !activeChannel?.id || loadingOlder || !hasMoreHistory) return;
@@ -288,17 +376,25 @@ export function ChannelWorkspace({
       addingFriend: false,
       friendRequested: false,
     });
-    const [friendRes, dmCheckRes, settingsRes, onlineRes] = await Promise.allSettled([
+    const canCheckCmtyMember = Boolean(
+      activeCosmosKey && cosmosList.find((c) => c.key === activeCosmosKey)?.joined,
+    );
+    const [friendRes, dmCheckRes, settingsRes, cmtyMemberRes] = await Promise.allSettled([
       client.contact.checkFriend(member.id),
       activeCosmosKey
         ? client.cmty.checkPrivateChat(activeCosmosKey, member.id)
         : Promise.resolve<{ allowed: boolean; reason?: string }>({ allowed: true }),
       activeCosmosKey ? client.cmty.getSettingsList(activeCosmosKey) : Promise.resolve(null),
-      client.online.checkOnlineStatus(member.id),
+      canCheckCmtyMember && activeCosmosKey
+        ? client.cmty.getMember(activeCosmosKey, member.id)
+        : Promise.resolve(null),
     ]);
 
-    if (onlineRes.status === "fulfilled" && onlineRes.value) {
-      const nextOnline = Boolean(onlineRes.value.isOnline);
+    if (
+      cmtyMemberRes.status === "fulfilled" &&
+      typeof cmtyMemberRes.value?.isOnline === "boolean"
+    ) {
+      const nextOnline = cmtyMemberRes.value.isOnline;
       setPreviewMember((prev) =>
         prev && prev.id === member.id ? { ...prev, online: nextOnline } : prev,
       );
@@ -381,8 +477,10 @@ export function ChannelWorkspace({
           id: previewMember.id,
           name: previewMember.name,
           avatar: previewMember.avatar,
+          avatarUrl: previewMember.avatarUrl,
           color: previewMember.color,
-          online: Boolean(previewMember.online),
+          // 好友/私聊在线态与社群在线态分属两套权限链路，进入单聊后由 SettingsDrawer 按好友链路单独校准
+          online: false,
           unread: 0,
           pinned: false,
           preview: "点击开始 1 对 1 私聊",
@@ -411,16 +509,21 @@ export function ChannelWorkspace({
     (c) => canAccessChannel(c, currentUserId, effectiveRoleCode) || canAccessChannel(c, currentUserId, persona),
   );
   // 默认频道只可能是文字频道：activeId 指向的频道对当前用户不可见（如私有频道无授权）时，
-  // 回落也要先找文字频道，避免成员进群后直接停在语音频道。
+  // 回落也要先找文字频道，并同步写回 activeChannelIdAtom，避免展示频道与全局消息加载频道脱节。
   const activeChannel = pickVisibleChannel(visibleChannels, activeId);
+  useEffect(() => {
+    if (activeChannel && activeId !== activeChannel.id) {
+      setActiveId(activeChannel.id);
+    }
+  }, [activeChannel, activeId, setActiveId]);
 
   // 未发送的文字与待引用回复都只属于当前频道：切换频道时不会把内容带到别的聊天框，
   // 切回原频道仍可继续编辑。私聊抽屉遵循同一规则。
   const activeChannelKey = activeChannel?.id ?? "";
   const { draft, setDraft } = useConversationDraft(activeChannelKey);
-  const [replyTargets, setReplyTargets] = useState<Record<string, string | null>>({});
+  const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTargetDraft | null>>({});
   const replyTarget = activeChannelKey ? replyTargets[activeChannelKey] ?? null : null;
-  const setReplyTarget = (next: string | null) => {
+  const setReplyTarget = (next: ReplyTargetDraft | null) => {
     if (!activeChannelKey) return;
     setReplyTargets((prev) => {
       if ((prev[activeChannelKey] ?? null) === next) return prev;
@@ -429,6 +532,150 @@ export function ChannelWorkspace({
       else delete updated[activeChannelKey];
       return updated;
     });
+  };
+
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const jumpAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    jumpAbortRef.current?.abort();
+    setHighlightedMsgId(null);
+  }, [activeChannelKey]);
+
+  useEffect(() => {
+    return () => {
+      jumpAbortRef.current?.abort();
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashAndScrollToChannelMsg = (targetId: string) => {
+    channelStickToBottomUntilRef.current = 0;
+    stickToBottomRef.current = false;
+    userScrolledChannelRef.current = true;
+    skipAutoScrollRef.current = true;
+    const locateNode = () => {
+      const container = msgListRef.current;
+      if (!container) return null;
+      return (
+        Array.from(container.querySelectorAll<HTMLElement>("[data-msg-id]")).find(
+          (el) => el.dataset.msgId === targetId || el.dataset.serverMsgId === targetId,
+        ) ?? null
+      );
+    };
+    window.requestAnimationFrame(() => {
+      const el = locateNode();
+      if (el) {
+        scrollChildIntoContainerCenter(msgListRef.current, el);
+      } else {
+        window.requestAnimationFrame(() => {
+          scrollChildIntoContainerCenter(msgListRef.current, locateNode());
+        });
+      }
+      setHighlightedMsgId(targetId);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedMsgId((prev) => (prev === targetId ? null : prev));
+        highlightTimerRef.current = null;
+      }, 2200);
+    });
+  };
+
+  const jumpToChannelMessage = async (options: {
+    replyToId?: string;
+    quote?: string | null;
+    fromIndex?: number;
+  }) => {
+    const directHit = findQuotedTargetMessage(messages, options);
+    if (directHit) {
+      flashAndScrollToChannelMsg(directHit.id);
+      return;
+    }
+
+    const targetId = options.replyToId?.trim();
+    if (!client || !activeChannel || (!targetId && !options.quote?.trim())) {
+      notify("未找到被引用的原消息");
+      return;
+    }
+
+    jumpAbortRef.current?.abort();
+    const controller = new AbortController();
+    jumpAbortRef.current = controller;
+
+    let workingList = messages;
+    let canLoadMore = hasMoreHistory;
+
+    for (let step = 0; step < 6 && canLoadMore && !controller.signal.aborted; step += 1) {
+      const seqs = workingList
+        .map((m) => m.seq)
+        .filter((s): s is number => typeof s === "number" && s > 0);
+      const oldestSeq = seqs.length > 0 ? Math.min(...seqs) : 0;
+      if (oldestSeq <= 1) {
+        canLoadMore = false;
+        setHasMoreHistory(false);
+        break;
+      }
+
+      try {
+        const res = await syncChannelHistory(client, activeChannel.id, currentUserId, oldestSeq);
+        if (controller.signal.aborted) return;
+        const older = res.messages;
+        canLoadMore = Boolean(res.hasMore && older.length > 0);
+        setHasMoreHistory(canLoadMore);
+        if (older.length === 0) break;
+
+        const existingIds = new Set(workingList.map((m) => m.id));
+        const uniqueOlder = older.filter((m) => !existingIds.has(m.id));
+        if (uniqueOlder.length === 0) break;
+
+        workingList = [...uniqueOlder, ...workingList];
+        skipAutoScrollRef.current = true;
+        setMessages((prev) => {
+          const prevIds = new Set(prev.map((m) => m.id));
+          const toPrepend = uniqueOlder.filter((m) => !prevIds.has(m.id));
+          return toPrepend.length > 0 ? [...toPrepend, ...prev] : prev;
+        });
+
+        if (res.missingProfileIds && res.missingProfileIds.length > 0) {
+          void resolveUserProfiles(client, res.missingProfileIds).then((profileMap) => {
+            if (profileMap.size === 0 || controller.signal.aborted) return;
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (!m.authorId || !profileMap.has(m.authorId)) return m;
+                const p = profileMap.get(m.authorId)!;
+                const nextName = p.nickname || m.author;
+                return {
+                  ...m,
+                  author: nextName,
+                  avatar: Array.from(nextName.trim())[0] || m.avatar,
+                  avatarUrl: p.avatar || m.avatarUrl,
+                };
+              }),
+            );
+          });
+        }
+
+        const loadedHit = findQuotedTargetMessage(workingList, {
+          replyToId: targetId,
+          quote: options.quote,
+        });
+        if (loadedHit) {
+          flashAndScrollToChannelMsg(loadedHit.id);
+          return;
+        }
+      } catch {
+        break;
+      }
+    }
+
+    if (!controller.signal.aborted) {
+      notify("未找到被引用的原消息（可能已被删除或过于久远）");
+    }
   };
 
   // 拉取当前用户在社群内的个人禁言状态
@@ -485,6 +732,106 @@ export function ChannelWorkspace({
 
   const currentCosmos = cosmosList.find((c) => c.key === activeCosmosKey) ?? null;
   const isGuest = Boolean(currentCosmos && !currentCosmos.joined);
+
+  useEffect(() => {
+    setMemberSearch("");
+    setDebouncedMemberSearch("");
+    setSearchedRailMembers(null);
+  }, [activeCosmosKey]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedMemberSearch(memberSearch.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [memberSearch]);
+
+  // 打开右侧成员栏或输入搜索词时，走 CMTY 单次边界校准（onlineCount + listMembers(onlineFirst)），零定时轮询
+  useEffect(() => {
+    if (rightRail !== "members") return;
+    if (!client || !activeCosmosKey || isGuest) {
+      setSearchedRailMembers(null);
+      return;
+    }
+
+    let cancelled = false;
+    const runRefresh = async () => {
+      setRailMembersLoading(true);
+      try {
+        const snap = await syncCommunityMembersAndOnline(client, activeCosmosKey, {
+          keyword: debouncedMemberSearch || undefined,
+          pageSize: 100,
+        });
+        if (cancelled) return;
+        if (typeof snap.onlineCount === "number") {
+          setCosmosList((prev) =>
+            prev.map((c) => (c.key === activeCosmosKey ? { ...c, online: snap.onlineCount! } : c)),
+          );
+        }
+        if (debouncedMemberSearch) {
+          setSearchedRailMembers(snap.members ?? []);
+        } else {
+          setSearchedRailMembers(null);
+          if (snap.members) {
+            setMembers(snap.members);
+          }
+        }
+      } finally {
+        if (!cancelled) setRailMembersLoading(false);
+      }
+    };
+
+    void runRefresh();
+
+    // 搜索过滤态下同步监听 member:changed（1s 防抖）；无过滤词时全局 mistoSdkSync 已统一防抖更新 cosmosMembersAtom
+    if (!debouncedMemberSearch) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const debouncer = createCommunityMemberChangeDebouncer(1000);
+    const onMemberChanged = (event: { communityId?: string }) => {
+      if (event?.communityId === activeCosmosKey) {
+        debouncer.schedule(activeCosmosKey, () => {
+          if (!cancelled) void runRefresh();
+        });
+      }
+    };
+    client.cmty.on("member:changed", onMemberChanged);
+    return () => {
+      cancelled = true;
+      debouncer.cancelAll();
+      client.cmty.off("member:changed", onMemberChanged);
+    };
+  }, [
+    rightRail,
+    client,
+    activeCosmosKey,
+    isGuest,
+    debouncedMemberSearch,
+    setCosmosList,
+    setMembers,
+  ]);
+
+  const displayedRailMembers = useMemo(() => {
+    if (debouncedMemberSearch) {
+      if (searchedRailMembers !== null) return searchedRailMembers;
+      const needle = debouncedMemberSearch.toLowerCase();
+      return members.filter(
+        (m) => m.name.toLowerCase().includes(needle) || m.id.toLowerCase().includes(needle),
+      );
+    }
+    return members;
+  }, [debouncedMemberSearch, members, searchedRailMembers]);
+
+  const railPresenceGroups = useMemo(
+    () => partitionMembersByPresence(displayedRailMembers),
+    [displayedRailMembers],
+  );
+  const totalCosmosOnline = currentCosmos?.joined
+    ? Math.max(0, currentCosmos.online || railPresenceGroups.online.length)
+    : railPresenceGroups.online.length;
 
   const handleJoinCurrentCosmos = async () => {
     if (!currentCosmos || joiningCosmos) return;
@@ -589,6 +936,11 @@ export function ChannelWorkspace({
       markSelfMessageSent(targetChannelId);
       markSelfMessageId(res.serverMsgId);
       markSelfMessageId(res.clientMsgId);
+      // 本端刚发出的图片消息即视为已读：把游标推进到该 seq，避免自发消息计入未读（服务端 markRead 幂等单调）。
+      const imgSentSeq = res.conversationSeq ?? 0;
+      void client.cmch
+        .markRead(targetChannelId, imgSentSeq > 0 ? imgSentSeq : undefined)
+        .catch(() => {});
       const serverId = res.serverMsgId || res.clientMsgId || localId;
       localChannelImageUrlsRef.current.set(serverId, previewUrl);
       if (res.serverMsgId) {
@@ -631,14 +983,34 @@ export function ChannelWorkspace({
     }
   };
 
-  const handleSend = async (retryMsgId?: string, retryText?: string, retryQuote?: string | null) => {
+  const handleSend = async (
+    retryMsgId?: string,
+    retryText?: string,
+    retryQuote?: string | null,
+    retryReplyToId?: string,
+  ) => {
     if (!canSpeak) {
       if (speakBlockReason) notify(speakBlockReason);
       return;
     }
     const text = (retryText ?? draft).trim();
     if (!text) return;
-    const activeQuote = retryMsgId ? (retryQuote ?? null) : replyTarget;
+    const draftReply = retryMsgId ? null : replyTarget;
+    const activeQuote = retryMsgId
+      ? (retryQuote ?? null)
+      : draftReply
+        ? formatReplyQuoteLabel(draftReply.author, draftReply.preview)
+        : null;
+    const activeReplyToId = retryMsgId
+      ? retryReplyToId
+      : draftReply?.serverMsgId || draftReply?.id;
+    const activeRefServerId =
+      retryMsgId
+        ? retryReplyToId && !retryReplyToId.startsWith("m_local_") && !retryReplyToId.startsWith("cm_")
+          ? retryReplyToId
+          : undefined
+        : draftReply?.serverMsgId;
+    const activeRefMsgType = draftReply?.messageType ?? 0;
     const composedText = activeQuote ? `> ${activeQuote}\n${text}` : text;
     const localId = retryMsgId || `m_local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -646,6 +1018,7 @@ export function ChannelWorkspace({
       setDraft("");
       setReplyTarget(null);
     }
+    stickToBottomRef.current = true;
 
     setMessages((prev) => {
       const exists = prev.some((m) => m.id === localId);
@@ -668,6 +1041,7 @@ export function ChannelWorkspace({
           time: "刚刚",
           text,
           quote: activeQuote,
+          replyToId: activeReplyToId,
           status: client && activeChannel ? ("sending" as const) : undefined,
         },
       ];
@@ -676,10 +1050,30 @@ export function ChannelWorkspace({
     if (client && activeChannel) {
       markSelfMessageSent(activeChannel.id);
       try {
-        const ack = await client.cmch.sendTextMessage(activeChannel.id, composedText);
+        const ack = activeQuote && activeRefServerId
+          ? await client.message.reply({
+              to: activeChannel.id,
+              conversationType: REPLY_CONV_TYPE_CHANNEL,
+              referenced: {
+                serverMsgId: activeRefServerId,
+                messageType: activeRefMsgType,
+                previewContent: activeQuote,
+              },
+              content: {
+                to: activeChannel.id,
+                content: text,
+                conversationType: REPLY_CONV_TYPE_CHANNEL,
+              },
+            })
+          : await client.cmch.sendTextMessage(activeChannel.id, composedText);
         markSelfMessageSent(activeChannel.id);
         markSelfMessageId(ack.serverMsgId);
         markSelfMessageId(ack.clientMsgId);
+        // 本端刚发出的消息即视为已读：把游标推进到该 seq，避免自发消息计入未读（服务端 markRead 幂等单调）。
+        const textSentSeq = ack.conversationSeq ?? 0;
+        void client.cmch
+          .markRead(activeChannel.id, textSentSeq > 0 ? textSentSeq : undefined)
+          .catch(() => {});
         setMessages((prev) =>
           prev.map((m) =>
             m.id === localId
@@ -687,6 +1081,7 @@ export function ChannelWorkspace({
                   ...m,
                   id: ack.serverMsgId || localId,
                   serverMsgId: ack.serverMsgId,
+                  seq: textSentSeq > 0 ? textSentSeq : m.seq,
                   status: undefined,
                   errorText: undefined,
                 }
@@ -825,7 +1220,7 @@ export function ChannelWorkspace({
           value={chSearch}
           onChange={(e) => setChSearch(e.target.value)}
           placeholder={t.channel.filterPlaceholder}
-          className="min-w-0 flex-1 h-8 px-3 rounded-lg text-xs outline-none bg-[var(--e-surface)] border border-[var(--e-border)] text-[var(--e-ink)]"
+          className="min-w-0 flex-1 h-8 px-3 rounded-[9px] text-xs outline-none bg-[var(--e-surface)]/85 border border-[var(--e-border)] text-[var(--e-ink)] transition focus:bg-[var(--e-surface)] focus:border-[var(--e-accent)]/45"
         />
         {canModChannels && onOpenManageChannels && (
           <button
@@ -836,7 +1231,7 @@ export function ChannelWorkspace({
             }}
             title={t.channel.manageChannelsTitle}
             aria-label={t.channel.manageChannelsTitle}
-            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-muted)] transition hover:border-[var(--e-accent)]/50 hover:text-[var(--e-accent)]"
+            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[9px] border border-[var(--e-border)] bg-[var(--e-surface)]/85 text-[var(--e-muted)] transition hover:bg-[var(--e-surface)] hover:border-[var(--e-accent)]/50 hover:text-[var(--e-accent)]"
           >
             <Settings2 size={14} />
           </button>
@@ -882,12 +1277,12 @@ export function ChannelWorkspace({
                             setSpaceTab("voice");
                           }
                         }}
-                        className={`w-full h-9 md:h-8 px-2.5 rounded-lg text-left text-[13px] flex items-center gap-2 cursor-pointer transition ${
+                        className={`w-full h-9 md:h-8 px-2.5 rounded-[9px] text-left text-[13px] flex items-center gap-2 cursor-pointer transition ${
                           active
-                            ? "bg-[var(--e-active)] text-[var(--e-accent)] font-semibold"
+                            ? "bg-[var(--e-surface)] text-[var(--e-accent)] font-semibold shadow-[0_1px_3px_rgba(18,24,56,0.06)] ring-1 ring-[var(--e-accent)]/16"
                             : unread > 0
-                              ? "text-[var(--e-ink)] font-semibold hover:bg-[var(--e-hover)]"
-                              : "text-[var(--e-ink2)] hover:bg-[var(--e-hover)]"
+                              ? "text-[var(--e-ink)] font-semibold hover:bg-[var(--e-surface)]/65"
+                              : "text-[var(--e-ink2)] hover:bg-[var(--e-surface)]/60"
                         }`}
                       >
                         <span className="opacity-70 shrink-0">
@@ -958,12 +1353,12 @@ export function ChannelWorkspace({
                       setActiveId(ch.id);
                       setMobileChannelsOpen(false);
                     }}
-                    className={`w-full h-9 md:h-8 px-2.5 rounded-lg text-left text-[13px] flex items-center gap-2 cursor-pointer transition ${
+                    className={`w-full h-9 md:h-8 px-2.5 rounded-[9px] text-left text-[13px] flex items-center gap-2 cursor-pointer transition ${
                       active
-                        ? "bg-[var(--e-active)] text-[var(--e-accent)] font-semibold"
+                        ? "bg-[var(--e-surface)] text-[var(--e-accent)] font-semibold shadow-[0_1px_3px_rgba(18,24,56,0.06)] ring-1 ring-[var(--e-accent)]/16"
                         : unread > 0
-                          ? "text-[var(--e-ink)] font-semibold hover:bg-[var(--e-hover)]"
-                          : "text-[var(--e-ink2)] hover:bg-[var(--e-hover)]"
+                          ? "text-[var(--e-ink)] font-semibold hover:bg-[var(--e-surface)]/65"
+                          : "text-[var(--e-ink2)] hover:bg-[var(--e-surface)]/60"
                     }`}
                   >
                     <span className="opacity-70 shrink-0">
@@ -995,7 +1390,7 @@ export function ChannelWorkspace({
   );
 
   return (
-    <section className="h-full max-w-[1600px] w-full mx-auto px-0 py-0 md:px-6 md:py-4 flex gap-4 xl:gap-5 min-h-0">
+    <section className="flex-1 h-full max-w-[1600px] w-full mx-auto px-0 py-0 md:px-6 md:py-4 flex gap-4 xl:gap-5 min-h-0 overflow-hidden">
       {/* 移动端左侧滑出频道抽屉 */}
       {mobileChannelsOpen && (
         <div className="fixed inset-0 z-[60] flex md:hidden">
@@ -1020,8 +1415,8 @@ export function ChannelWorkspace({
         </div>
       )}
 
-      {/* 桌面端左侧可搜索、可折叠分组频道目录 */}
-      <aside className="w-[212px] xl:w-[232px] 2xl:w-[252px] shrink-0 hidden md:flex flex-col min-h-0 gap-2.5">
+      {/* 桌面端左侧可搜索、可折叠分组频道目录（半透明磨砂次级舱体，与主聊天卡形成立体双层落差） */}
+      <aside className="w-[222px] xl:w-[240px] 2xl:w-[258px] shrink-0 hidden md:flex flex-col min-h-0 gap-3 rounded-[20px] border border-[var(--e-border)] bg-[var(--e-rail-glass)] p-3 backdrop-blur-xl shadow-[var(--e-rail-shadow)]">
         {channelDirectoryContent}
       </aside>
 
@@ -1083,13 +1478,26 @@ export function ChannelWorkspace({
                 size="sm"
                 variant="ai"
                 aria-label={canModPosts ? t.channel.chatToPost : t.channel.aiSummary}
-                onClick={() =>
-                  onOpenAi(
-                    canModPosts
-                      ? "把当前频道刚才的精华整理成干货帖草稿"
-                      : "帮我总结当前频道刚才聊了啥",
-                  )
-                }
+                onClick={() => {
+                  const targetChId = activeChannel?.id ?? "";
+                  const targetChName = activeChannel?.name ?? "";
+                  const verified = canReuseLocalChannelMessages(targetChId, messagesOwnerId);
+                  onOpenAi({
+                    mode: canModPosts ? "chatToPost" : "summarize",
+                    prompt: canModPosts
+                      ? `把【#${targetChName || "当前频道"}】频道刚才的精华讨论整理成干货帖草稿`
+                      : `帮我总结【#${targetChName || "当前频道"}】频道刚才聊了啥`,
+                    cmtyId: activeCosmosKey || undefined,
+                    channelId: targetChId || undefined,
+                    channelName: targetChName || undefined,
+                    ...(verified
+                      ? {
+                          recentTurns: buildAiTurnsFromMessages(messages),
+                          turnsVerified: true,
+                        }
+                      : {}),
+                  });
+                }}
                 className="px-2 sm:px-2.5"
               >
                 <Sparkles size={13} />
@@ -1126,6 +1534,12 @@ export function ChannelWorkspace({
             >
               <Users size={13} />
               <span className="hidden sm:inline">{t.channel.members}</span>
+              {currentCosmos?.joined && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--e-success-soft)] px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-[var(--e-success)]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--e-online)]" />
+                  {totalCosmosOnline}
+                </span>
+              )}
             </Button>
           </div>
         </div>
@@ -1242,13 +1656,36 @@ export function ChannelWorkspace({
         {/* 消息流 */}
         <div
           ref={msgListRef}
+          onWheel={(e) => {
+            userScrolledChannelRef.current = true;
+            if (e.deltaY < 0) {
+              channelStickToBottomUntilRef.current = 0;
+            }
+          }}
+          onTouchStart={() => {
+            userScrolledChannelRef.current = true;
+            channelStickToBottomUntilRef.current = 0;
+          }}
+          onPointerDown={() => {
+            userScrolledChannelRef.current = true;
+            channelStickToBottomUntilRef.current = 0;
+          }}
           onScroll={(e) => {
-            if (e.currentTarget.scrollTop <= 24 && hasMoreHistory && !loadingOlder) {
+            const target = e.currentTarget;
+            if (userScrolledChannelRef.current) {
+              stickToBottomRef.current =
+                target.scrollHeight - target.scrollTop - target.clientHeight <= 56;
+            }
+            if (!userScrolledChannelRef.current || Date.now() < channelStickToBottomUntilRef.current) {
+              return;
+            }
+            if (target.scrollTop <= 24 && hasMoreHistory && !loadingOlder) {
               void loadOlderHistory();
             }
           }}
-          className="flex-1 overflow-y-auto px-5 py-4 space-y-4"
+          className="flex-1 overflow-y-auto px-5 py-4"
         >
+          <div ref={msgContentRef} className="space-y-4">
 
           {messages.length > 0 && (
             <div className="flex justify-center">
@@ -1284,11 +1721,23 @@ export function ChannelWorkspace({
               </div>
             ) : null;
 
+            const isHighlighted = Boolean(
+              highlightedMsgId &&
+                (highlightedMsgId === m.id ||
+                  (m.serverMsgId && highlightedMsgId === m.serverMsgId)),
+            );
+
             if (m.recalled) {
               return (
                 <Fragment key={m.id}>
                   {dateDivider}
-                  <div className="flex justify-center py-1">
+                  <div
+                    data-msg-id={m.id}
+                    data-server-msg-id={m.serverMsgId || ""}
+                    className={`flex justify-center rounded-lg py-1 transition-colors duration-500 ${
+                      isHighlighted ? "bg-[var(--e-active)] ring-1 ring-[var(--e-accent)]/40" : ""
+                    }`}
+                  >
                     <span className="text-[11px] px-3 py-0.5 rounded-md bg-[var(--e-subtle)] text-[var(--e-muted)]">
                       {m.author} 撤回了一条消息
                     </span>
@@ -1301,7 +1750,15 @@ export function ChannelWorkspace({
             return (
               <Fragment key={m.id}>
                 {dateDivider}
-                <div className="group relative flex items-start gap-3 p-2 -mx-2 rounded-xl hover:bg-[var(--e-hover)] transition">
+                <div
+                  data-msg-id={m.id}
+                  data-server-msg-id={m.serverMsgId || ""}
+                  className={`group relative flex items-start gap-3 p-2 -mx-2 rounded-xl transition duration-300 ${
+                    isHighlighted
+                      ? "bg-[var(--e-active)] ring-1 ring-[var(--e-accent)]/45"
+                      : "hover:bg-[var(--e-hover)]"
+                  }`}
+                >
                 <button
                   type="button"
                   disabled={!canPreviewAuthor}
@@ -1352,7 +1809,7 @@ export function ChannelWorkspace({
                             void handleSendImage(pendingImg.file, m.id);
                             return;
                           }
-                          void handleSend(m.id, m.text, m.quote);
+                          void handleSend(m.id, m.text, m.quote, m.replyToId);
                         }}
                         className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--e-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--e-danger)] transition hover:bg-[var(--e-danger)] hover:text-white"
                       >
@@ -1362,9 +1819,21 @@ export function ChannelWorkspace({
                     )}
                   </div>
                   {m.quote && (
-                    <div className="text-xs px-2.5 py-1 rounded-lg border-l-2 border-[var(--e-accent)] bg-[var(--e-subtle)] text-[var(--e-muted)] truncate">
-                      {m.quote}
-                    </div>
+                    <button
+                      type="button"
+                      title="点击定位到被引用消息"
+                      onClick={() =>
+                        void jumpToChannelMessage({
+                          replyToId: m.replyToId,
+                          quote: m.quote,
+                          fromIndex: idx,
+                        })
+                      }
+                      className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border-l-2 border-[var(--e-accent)] bg-[var(--e-subtle)] px-2.5 py-1 text-left text-xs text-[var(--e-muted)] transition hover:bg-[var(--e-active)] hover:text-[var(--e-ink)]"
+                    >
+                      <CornerUpLeft size={12} className="shrink-0 text-[var(--e-accent)]" />
+                      <span className="truncate">{m.quote}</span>
+                    </button>
                   )}
                   {(() => {
                     const attachment = resolveChatImageAttachment(m);
@@ -1436,7 +1905,7 @@ export function ChannelWorkspace({
                               if (pendingImg) {
                                 void handleSendImage(pendingImg.file, m.id);
                               } else {
-                                void handleSend(m.id, m.text, m.quote);
+                                void handleSend(m.id, m.text, m.quote, m.replyToId);
                               }
                             }}
                             onReloadRemote={reloadRemote}
@@ -1444,7 +1913,10 @@ export function ChannelWorkspace({
                             onImageLoad={() => {
                               const el = msgListRef.current;
                               if (!el || skipAutoScrollRef.current) return;
-                              if (el.scrollHeight - el.scrollTop - el.clientHeight < 480) {
+                              if (
+                                Date.now() < channelStickToBottomUntilRef.current ||
+                                el.scrollHeight - el.scrollTop - el.clientHeight < 480
+                              ) {
                                 el.scrollTop = el.scrollHeight;
                               }
                             }}
@@ -1470,7 +1942,18 @@ export function ChannelWorkspace({
                 <div className="opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition absolute right-2 -top-2 flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-[var(--e-surface)] border border-[var(--e-border-strong)] shadow-sm text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setReplyTarget(`${m.author}：${m.text.slice(0, 22)}`)}
+                    onClick={() =>
+                      setReplyTarget({
+                        id: m.id,
+                        serverMsgId: m.serverMsgId,
+                        seq: m.seq,
+                        author: m.author,
+                        preview: m.isImage
+                          ? formatMessagePreview("[图片]", locale)
+                          : m.text.replace(/\s+/g, " ").trim().slice(0, 48),
+                        messageType: m.isImage ? 1 : 0,
+                      })
+                    }
                     className="px-2 py-0.5 rounded-md hover:bg-[var(--e-hover)] cursor-pointer"
                   >
                     回复
@@ -1533,10 +2016,20 @@ export function ChannelWorkspace({
                       举报
                     </button>
                   )}
-                  {canModPosts && featureFlags.enableAi && (
+                  {canModPosts && featureFlags.enableAi && !m.isImage && (
                     <button
                       type="button"
-                      onClick={() => onOpenAi(`把「${m.author}」这条消息整理成干货帖`)}
+                      onClick={() =>
+                        onOpenAi({
+                          mode: "chatToPost",
+                          prompt: `请把「${m.author}」在【#${activeChannel?.name || "当前频道"}】分享的这条消息整理成一篇结构清晰的干货帖草稿`,
+                          cmtyId: activeCosmosKey || undefined,
+                          channelId: activeChannel?.id || undefined,
+                          channelName: activeChannel?.name || undefined,
+                          recentTurns: buildAiTurnsFromMessages([m]),
+                          turnsVerified: true,
+                        })
+                      }
                       className="px-2 py-0.5 rounded-md hover:bg-[var(--e-hover)] text-[var(--e-accent)] cursor-pointer"
                     >
                       转干货
@@ -1578,12 +2071,28 @@ export function ChannelWorkspace({
             );
           })}
           <div ref={messagesEndRef} />
+          </div>
         </div>
 
         {/* 引用回复条 */}
         {replyTarget && (
           <div className="px-4 py-2 border-t border-[var(--e-border)] bg-[var(--e-subtle)] flex items-center justify-between text-xs">
-            <span className="truncate text-[var(--e-ink2)]">回复 {replyTarget}</span>
+            <button
+              type="button"
+              title="点击定位到被引用消息"
+              onClick={() =>
+                void jumpToChannelMessage({
+                  replyToId: replyTarget.serverMsgId || replyTarget.id,
+                  quote: formatReplyQuoteLabel(replyTarget.author, replyTarget.preview),
+                })
+              }
+              className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[var(--e-ink2)] transition hover:text-[var(--e-accent)]"
+            >
+              <CornerUpLeft size={13} className="shrink-0 text-[var(--e-accent)]" />
+              <span className="truncate">
+                回复 {formatReplyQuoteLabel(replyTarget.author, replyTarget.preview)}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => setReplyTarget(null)}
@@ -1725,42 +2234,131 @@ export function ChannelWorkspace({
             className="fixed inset-0 z-[55] bg-[rgba(15,18,30,0.28)] backdrop-blur-[3px] xl:hidden"
             onClick={() => setRightRail(null)}
           />
-          <aside className="fixed inset-y-0 right-0 z-[60] flex w-[min(84vw,296px)] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--e-border-strong)] bg-[var(--e-surface)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] text-xs shadow-2xl xl:static xl:z-auto xl:w-[208px] xl:rounded-[20px] xl:border xl:border-[var(--e-border)] xl:bg-[var(--e-glass)] xl:p-4 xl:shadow-none xl:backdrop-blur-xl 2xl:w-[232px]">
-          <div className="font-semibold flex items-center justify-between text-[var(--e-muted)]">
-            <span>{t.channel.onlineMembers(members.length)}</span>
-            <button
-              type="button"
-              onClick={() => setRightRail(null)}
-              className="cursor-pointer hover:text-[var(--e-ink)]"
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <div className="space-y-1.5">
-            {members.map((m) => (
+          <aside className="fixed inset-y-0 right-0 z-[60] flex w-[min(84vw,296px)] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--e-border-strong)] bg-[var(--e-surface)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] text-xs shadow-2xl xl:static xl:z-auto xl:w-[224px] xl:rounded-[20px] xl:border xl:border-[var(--e-border)] xl:bg-[var(--e-rail-glass)] xl:p-4 xl:shadow-[var(--e-rail-shadow)] xl:backdrop-blur-xl 2xl:w-[248px]">
+            <div className="flex items-center justify-between gap-2 font-semibold text-[var(--e-ink)]">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--e-online)]" />
+                <span className="truncate">{t.channel.onlineMembers(totalCosmosOnline)}</span>
+                {currentCosmos?.members ? (
+                  <span className="text-[11px] font-normal text-[var(--e-muted)]">
+                    / {currentCosmos.members}
+                  </span>
+                ) : null}
+              </div>
               <button
-                key={m.id}
                 type="button"
-                onClick={() => void openMemberPreview(m)}
-                className="w-full flex items-center gap-2 p-1.5 rounded-lg hover:bg-[var(--e-hover)] cursor-pointer text-left"
+                onClick={() => setRightRail(null)}
+                className="cursor-pointer text-[var(--e-muted)] hover:text-[var(--e-ink)]"
               >
-                <MistoAvatar
-                  src={m.avatarUrl}
-                  fallback={m.avatar}
-                  bg={m.color}
-                  alt={m.name}
-                  className="w-7 h-7 rounded-full text-[11px]"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium truncate text-[var(--e-ink)]">{m.name}</div>
-                  <div className="text-[10px] text-[var(--e-muted)]">
-                    {resolveRoleLabel(m.roleCode, m.roleName)}
-                  </div>
-                </div>
+                <X size={14} />
               </button>
-            ))}
-          </div>
-        </aside>
+            </div>
+
+            <div className="relative">
+              <Search
+                size={12}
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--e-muted)]"
+              />
+              <input
+                type="search"
+                value={memberSearch}
+                onChange={(e) => setMemberSearch(e.target.value)}
+                placeholder={t.channel.searchMembers}
+                aria-label={t.channel.searchMembers}
+                className="h-8 w-full rounded-[9px] border border-[var(--e-border)] bg-[var(--e-surface-soft)] pr-7 pl-7 text-[11.5px] text-[var(--e-ink)] outline-none placeholder:text-[var(--e-muted)] focus:border-[var(--e-accent)]"
+              />
+              {memberSearch && (
+                <button
+                  type="button"
+                  onClick={() => setMemberSearch("")}
+                  aria-label="清空成员搜索"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-[var(--e-muted)] hover:text-[var(--e-ink)]"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+
+            {railMembersLoading && displayedRailMembers.length === 0 ? (
+              <div className="py-6 text-center text-[11.5px] text-[var(--e-muted)]">
+                正在同步成员状态…
+              </div>
+            ) : displayedRailMembers.length === 0 ? (
+              <div className="py-6 text-center text-[11.5px] text-[var(--e-muted)]">
+                {t.channel.noMatchingMembers}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {railPresenceGroups.online.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="px-1.5 text-[10.5px] font-semibold tracking-wide text-[var(--e-success)]">
+                      {t.channel.onlineMembers(
+                        debouncedMemberSearch ? railPresenceGroups.online.length : totalCosmosOnline,
+                      )}
+                    </div>
+                    {railPresenceGroups.online.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => void openMemberPreview(m)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg p-1.5 text-left transition hover:bg-[var(--e-hover)]"
+                      >
+                        <div className="relative shrink-0">
+                          <MistoAvatar
+                            src={m.avatarUrl}
+                            fallback={m.avatar}
+                            bg={m.color}
+                            alt={m.name}
+                            className="h-7 w-7 rounded-full text-[11px]"
+                          />
+                          <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full bg-[var(--e-online)] ring-2 ring-[var(--e-surface)]" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-[var(--e-ink)]">{m.name}</div>
+                          <div className="truncate text-[10px] text-[var(--e-muted)]">
+                            {resolveRoleLabel(m.roleCode, m.roleName)}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {railPresenceGroups.offline.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="px-1.5 text-[10.5px] font-semibold tracking-wide text-[var(--e-muted)]">
+                      {t.channel.offlineMembers(railPresenceGroups.offline.length)}
+                    </div>
+                    {railPresenceGroups.offline.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => void openMemberPreview(m)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg p-1.5 text-left opacity-70 transition hover:bg-[var(--e-hover)] hover:opacity-100"
+                      >
+                        <div className="relative shrink-0">
+                          <MistoAvatar
+                            src={m.avatarUrl}
+                            fallback={m.avatar}
+                            bg={m.color}
+                            alt={m.name}
+                            className="h-7 w-7 rounded-full text-[11px]"
+                          />
+                          <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full bg-[var(--e-border-strong)] ring-2 ring-[var(--e-surface)]" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-[var(--e-ink2)]">{m.name}</div>
+                          <div className="truncate text-[10px] text-[var(--e-muted)]">
+                            {resolveRoleLabel(m.roleCode, m.roleName)}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </aside>
         </>
       )}
 
@@ -1770,7 +2368,7 @@ export function ChannelWorkspace({
             className="fixed inset-0 z-[55] bg-[rgba(15,18,30,0.28)] backdrop-blur-[3px] md:hidden"
             onClick={() => setRightRail(null)}
           />
-          <aside className="fixed inset-y-0 right-0 z-[60] flex w-[min(88vw,320px)] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--e-border-strong)] bg-[var(--e-surface)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] text-xs shadow-2xl md:static md:z-auto md:w-[264px] md:rounded-[20px] md:border md:border-[var(--e-border)] md:bg-[var(--e-glass)] md:p-4 md:shadow-none md:backdrop-blur-xl 2xl:w-[296px]">
+          <aside className="fixed inset-y-0 right-0 z-[60] flex w-[min(88vw,320px)] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--e-border-strong)] bg-[var(--e-surface)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] text-xs shadow-2xl md:static md:z-auto md:w-[264px] md:rounded-[20px] md:border md:border-[var(--e-border)] md:bg-[var(--e-rail-glass)] md:p-4 md:shadow-[var(--e-rail-shadow)] md:backdrop-blur-xl 2xl:w-[296px]">
           {(() => {
             const chPosts = forumPosts
               .filter((p) => p.channelId === activeChannel.id)
@@ -1961,13 +2559,20 @@ export function ChannelWorkspace({
         {previewMember && (
           <div className="space-y-4">
             <div className="flex items-center gap-3.5">
-              <MistoAvatar
-                src={previewMember.avatarUrl}
-                fallback={previewMember.avatar}
-                bg={previewMember.color}
-                alt={previewMember.name}
-                className="h-12 w-12 rounded-full text-[16px] shadow-sm"
-              />
+              <div className="relative shrink-0">
+                <MistoAvatar
+                  src={previewMember.avatarUrl}
+                  fallback={previewMember.avatar}
+                  bg={previewMember.color}
+                  alt={previewMember.name}
+                  className="h-12 w-12 rounded-full text-[16px] shadow-sm"
+                />
+                <span
+                  className={`absolute right-0 bottom-0 h-3.5 w-3.5 rounded-full ring-2 ring-[var(--e-surface)] ${
+                    previewMember.online ? "bg-[var(--e-online)]" : "bg-[var(--e-border-strong)]"
+                  }`}
+                />
+              </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate text-[15px] font-semibold text-[var(--e-ink)]">
@@ -1984,9 +2589,23 @@ export function ChannelWorkspace({
                     </span>
                   )}
                 </div>
-                <div className="mt-1.5">
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex rounded-[6px] bg-[var(--e-active)] px-2 py-0.5 text-[11px] font-medium text-[var(--e-accent)]">
                     {resolveRoleLabel(previewMember.roleCode, previewMember.roleName)}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                      previewMember.online
+                        ? "bg-[var(--e-success-soft)] text-[var(--e-success)]"
+                        : "bg-[var(--e-subtle)] text-[var(--e-muted)]"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        previewMember.online ? "bg-[var(--e-online)]" : "bg-[var(--e-border-strong)]"
+                      }`}
+                    />
+                    {previewMember.online ? "社群在线" : "离线"}
                   </span>
                 </div>
               </div>
@@ -2039,7 +2658,7 @@ export function ChannelWorkspace({
               type="button"
               onClick={() => {
                 setSearchOpen(false);
-                notify(`已定位到 ${hit.author} 的消息`);
+                void jumpToChannelMessage({ replyToId: hit.id, quote: `${hit.author}：${hit.text}` });
               }}
               className="w-full text-left p-2.5 rounded-lg bg-[var(--e-subtle)] hover:bg-[var(--e-hover)] cursor-pointer space-y-0.5"
             >

@@ -12,6 +12,7 @@ import {
   notifPrefsAtom,
 } from "@/shared/state/appAtoms";
 import { formatMessagePreview } from "@/shared/lib/formatMessagePreview";
+import { extractReplyFromPayload } from "@/shared/lib/messageReply";
 import { playMistoSound } from "@/shared/lib/sound";
 import {
   isKnownSelfMessageId,
@@ -30,6 +31,10 @@ import {
 } from "@/features/cosmos/permissions";
 import { pickInitialChannelId } from "@/features/cosmos/channelSelection";
 import {
+  createCommunityMemberChangeDebouncer,
+  mapCmtyMemberToCosmosMember,
+} from "@/features/cosmos/communityPresence";
+import {
   activeCallAtom,
   activeChannelIdAtom,
   activeCosmosKeyAtom,
@@ -38,6 +43,7 @@ import {
   channelGroupsAtom,
   channelHasMoreHistoryAtom,
   channelMessagesAtom,
+  channelMessagesOwnerIdAtom,
   channelsAtom,
   coldStartModeAtom,
   cosmosListAtom,
@@ -57,6 +63,7 @@ import {
   type ActiveCallState,
   type ChannelMessage,
   type CosmosItem,
+  type CosmosMember,
   type DmPeer,
   type ForumPost,
   type IncomingMessageAlert,
@@ -158,6 +165,12 @@ export function extractPayloadText(payload?: Record<string, unknown>, fallback =
   // NET_CALL 记录没有 content，必须在通用兜底前识别，否则会显示成 [消息]。
   const callRecord = parseCallRecord(payload);
   if (callRecord) return describeCallRecord(callRecord);
+  const replyMeta = extractReplyFromPayload(payload, fallback);
+  if (typeof replyMeta.bodyText === "string" && replyMeta.bodyText.trim()) {
+    return replyMeta.bodyText;
+  }
+  const inner = replyMeta.innerPayload;
+  if (inner && typeof inner.originalUrl === "string") return "[图片]";
   const content = payload.content ?? payload.text ?? payload.preview;
   if (typeof content === "string" && content.trim()) return content;
   if (typeof payload.originalUrl === "string") return "[图片]";
@@ -204,20 +217,26 @@ export function extractImagePayload(payload?: Record<string, unknown>): {
   thumbnailEncryption?: MediaEncryptionPayload;
 } {
   if (!payload || typeof payload !== "object") return {};
+  const source =
+    typeof payload.originalUrl === "string" || typeof payload.thumbnailUrl === "string"
+      ? payload
+      : typeof payload.message === "object" && payload.message !== null
+        ? (payload.message as Record<string, unknown>)
+        : payload;
   const originalUrl =
-    typeof payload.originalUrl === "string" && payload.originalUrl.trim()
-      ? payload.originalUrl.trim()
+    typeof source.originalUrl === "string" && source.originalUrl.trim()
+      ? source.originalUrl.trim()
       : undefined;
   const thumbnailUrl =
-    typeof payload.thumbnailUrl === "string" && payload.thumbnailUrl.trim()
-      ? payload.thumbnailUrl.trim()
+    typeof source.thumbnailUrl === "string" && source.thumbnailUrl.trim()
+      ? source.thumbnailUrl.trim()
       : undefined;
   if (!originalUrl && !thumbnailUrl) return {};
   return {
     imageUrl: originalUrl || thumbnailUrl,
     thumbnailUrl,
-    originalEncryption: normalizeEncryption(payload.originalEncryption),
-    thumbnailEncryption: normalizeEncryption(payload.thumbnailEncryption),
+    originalEncryption: normalizeEncryption(source.originalEncryption),
+    thumbnailEncryption: normalizeEncryption(source.thumbnailEncryption),
   };
 }
 
@@ -253,7 +272,12 @@ export interface ResolvedUserProfile {
   avatar?: string;
 }
 
-/** 批量解析 userId -> 真实用户昵称与头像 URL，优先用缓存，缺失再批量请求 batchPublicInfo。 */
+function isRealNickname(name: string | undefined | null, userId: string): name is string {
+  const trimmed = name?.trim();
+  return Boolean(trimmed && trimmed !== userId);
+}
+
+/** 批量解析 userId -> 真实用户昵称与头像 URL，优先用缓存，缺失或仅为 userId 占位时再批量请求 batchPublicInfo。 */
 export async function resolveUserProfiles(
   client: IMClient | null,
   userIds: readonly string[],
@@ -266,7 +290,7 @@ export async function resolveUserProfiles(
 
   for (const id of unique) {
     const cached = client.user.getCachedProfile(id);
-    if (cached?.nickname?.trim()) {
+    if (isRealNickname(cached?.nickname, id)) {
       result.set(id, { nickname: cached.nickname.trim(), avatar: cached.avatar || undefined });
     } else {
       missing.push(id);
@@ -279,8 +303,11 @@ export async function resolveUserProfiles(
       const profiles = await client.user.batchPublicInfo(batch);
       for (const p of profiles ?? []) {
         if (p?.userId) {
+          const liveNick = isRealNickname(p.nickname, p.userId)
+            ? p.nickname.trim()
+            : client.user.resolveDisplayName(p.userId);
           result.set(p.userId, {
-            nickname: p.nickname?.trim() || client.user.resolveDisplayName(p.userId),
+            nickname: liveNick,
             avatar: p.avatar || undefined,
           });
         }
@@ -382,7 +409,74 @@ export async function syncCosmosList(client: IMClient): Promise<CosmosItem[]> {
     }
   });
 
+  // 仅对已加入的社群并发查询 CMTY/onlineCount（非成员禁止调 onlineCount）
+  const memberItems = Array.from(joinedMap.values()).filter((item) => item.joined);
+  if (memberItems.length > 0) {
+    const counts = await Promise.allSettled(
+      memberItems.map((item) => client.cmty.onlineCount(item.key)),
+    );
+    counts.forEach((res, idx) => {
+      if (res.status === "fulfilled" && typeof res.value?.onlineCount === "number") {
+        const target = memberItems[idx];
+        const cur = joinedMap.get(target.key);
+        if (cur) {
+          joinedMap.set(target.key, { ...cur, online: Math.max(0, res.value.onlineCount) });
+        }
+      }
+    });
+  }
+
   return Array.from(joinedMap.values());
+}
+
+/**
+ * 并行校准指定已加入社群的 MQTT 用户级在线人数（`cmty.onlineCount`）与第一页在线优先成员快照（`cmty.listMembers`）。
+ * 严守 SDK 边界：绝不调用 `client.online.*` 或 `PRESENCE`。
+ */
+export async function syncCommunityMembersAndOnline(
+  client: IMClient,
+  communityId: string,
+  options?: { keyword?: string; roleCode?: string; isOnline?: boolean; page?: number; pageSize?: number },
+): Promise<{
+  onlineCount?: number;
+  total?: number;
+  members?: CosmosMember[];
+}> {
+  const [onlineRes, membersRes] = await Promise.allSettled([
+    client.cmty.onlineCount(communityId),
+    client.cmty.listMembers({
+      communityId,
+      keyword: options?.keyword?.trim() || undefined,
+      roleCode: options?.roleCode?.trim() || undefined,
+      isOnline: options?.isOnline,
+      page: options?.page ?? 1,
+      pageSize: options?.pageSize ?? 50,
+      sortBy: "onlineFirst",
+    }),
+  ]);
+
+  const onlineCount =
+    onlineRes.status === "fulfilled" && typeof onlineRes.value?.onlineCount === "number"
+      ? Math.max(0, onlineRes.value.onlineCount)
+      : undefined;
+
+  if (membersRes.status !== "fulfilled") {
+    return { onlineCount };
+  }
+
+  const rawMembers = membersRes.value.members ?? [];
+  const profileMap = await resolveUserProfiles(
+    client,
+    rawMembers.map((m) => m.userId),
+  );
+  const members = rawMembers.map((m) =>
+    mapCmtyMemberToCosmosMember(m, profileMap.get(m.userId)),
+  );
+  return {
+    onlineCount,
+    total: membersRes.value.total ?? rawMembers.length,
+    members,
+  };
 }
 
 export async function syncDmAndContacts(client: IMClient) {
@@ -394,10 +488,14 @@ export async function syncDmAndContacts(client: IMClient) {
   ]);
 
   const peerMap = new Map<string, DmPeer>();
+  const remarkedIds = new Set<string>();
 
   if (contactRes.status === "fulfilled") {
     for (const c of contactRes.value.contacts ?? []) {
-      const displayName = c.remark || c.nickname || c.contactUserId;
+      if (c.remark?.trim()) {
+        remarkedIds.add(c.contactUserId);
+      }
+      const displayName = c.remark?.trim() || c.nickname?.trim() || c.contactUserId;
       peerMap.set(c.contactUserId, {
         id: c.contactUserId,
         name: displayName,
@@ -455,6 +553,57 @@ export async function syncDmAndContacts(client: IMClient) {
           name: b.remark || b.nickname || b.contactUserId,
         }))
       : [];
+
+  // 对缺失真实昵称或头像的联系人 / 好友申请 / 黑名单用户，批量走 batchPublicInfo 补齐资料
+  const missingProfileIds = new Set<string>();
+  for (const peer of peerMap.values()) {
+    if (!remarkedIds.has(peer.id) && (!isRealNickname(peer.name, peer.id) || !peer.avatarUrl)) {
+      missingProfileIds.add(peer.id);
+    }
+  }
+  for (const req of friendRequests) {
+    if (req.requesterId && !isRealNickname(req.name, req.requesterId)) {
+      missingProfileIds.add(req.requesterId);
+    }
+  }
+  for (const blocked of blockedUsers) {
+    if (blocked.userId && !isRealNickname(blocked.name, blocked.userId)) {
+      missingProfileIds.add(blocked.userId);
+    }
+  }
+
+  if (missingProfileIds.size > 0) {
+    const profileMap = await resolveUserProfiles(client, Array.from(missingProfileIds));
+    for (const [id, peer] of peerMap.entries()) {
+      const resolved = profileMap.get(id);
+      if (!resolved) continue;
+      const nextName =
+        !remarkedIds.has(id) && isRealNickname(resolved.nickname, id)
+          ? resolved.nickname.trim()
+          : peer.name;
+      const nextAvatarUrl = peer.avatarUrl || resolved.avatar;
+      if (nextName !== peer.name || nextAvatarUrl !== peer.avatarUrl) {
+        peerMap.set(id, {
+          ...peer,
+          name: nextName,
+          avatar: Array.from(nextName.trim())[0] || peer.avatar,
+          avatarUrl: nextAvatarUrl,
+        });
+      }
+    }
+    for (const req of friendRequests) {
+      const resolved = profileMap.get(req.requesterId);
+      if (resolved && isRealNickname(resolved.nickname, req.requesterId)) {
+        req.name = resolved.nickname.trim();
+      }
+    }
+    for (const blocked of blockedUsers) {
+      const resolved = profileMap.get(blocked.userId);
+      if (resolved && isRealNickname(resolved.nickname, blocked.userId)) {
+        blocked.name = resolved.nickname.trim();
+      }
+    }
+  }
 
   return {
     peers: Array.from(peerMap.values()),
@@ -529,6 +678,7 @@ function mapChannelRowsFast(
         (m.from === currentUserId ? "我" : m.from);
       // 频道图片已改为标准 IMAGE 消息，历史/补洞必须还原图片元数据，否则只剩“[图片]”文本。
       const imgMeta = m.recalled ? {} : extractImagePayload(m.payload);
+      const replyMeta = m.recalled ? {} : extractReplyFromPayload(m.payload);
       return {
         id: m.serverMsgId || m.clientMsgId || `cm_${m.conversationSeq}`,
         serverMsgId: m.serverMsgId,
@@ -542,6 +692,8 @@ function mapChannelRowsFast(
         role: "",
         time: formatShortTime(m.sendTime),
         text: m.recalled ? "消息已撤回" : imgMeta.imageUrl ? "[图片]" : extractPayloadText(m.payload),
+        ...(replyMeta.quote ? { quote: replyMeta.quote } : {}),
+        ...(replyMeta.replyToId ? { replyToId: replyMeta.replyToId } : {}),
         ...imgMeta,
         ...(imgMeta.imageUrl ? { isImage: true } : {}),
         recalled: Boolean(m.recalled),
@@ -736,6 +888,7 @@ export function useMistoSdkSync() {
   const setRoles = useSetAtom(rolesAtom);
   const setGroups = useSetAtom(channelGroupsAtom);
   const [channelMessages, setChannelMessages] = useAtom(channelMessagesAtom);
+  const setChannelMessagesOwnerId = useSetAtom(channelMessagesOwnerIdAtom);
   const [channelHasMore, setChannelHasMore] = useAtom(channelHasMoreHistoryAtom);
   const setForumPosts = useSetAtom(forumPostsAtom);
   const setMembers = useSetAtom(cosmosMembersAtom);
@@ -784,6 +937,7 @@ export function useMistoSdkSync() {
       setChannels([]);
       setActiveChannelId("");
       setChannelMessages([]);
+      setChannelMessagesOwnerId("");
       setForumPosts([]);
       setMembers([]);
       setJoinRequests([]);
@@ -879,6 +1033,7 @@ export function useMistoSdkSync() {
     if (!client || !user || !activeCosmosKey) return;
     let cancelled = false;
     setChannelMessages([]);
+    setChannelMessagesOwnerId("");
     setChannelHasMore(false);
     setMembers([]);
     setForumPosts([]);
@@ -1119,31 +1274,7 @@ export function useMistoSdkSync() {
           );
           if (!cancelled) {
             setMembers(
-              rawMembers.map((m) => {
-                const resolved = profileMap.get(m.userId);
-                const name = m.nickname?.trim() || resolved?.nickname || m.userId;
-                const roleList = m.roles ?? [];
-                const ownerRole = roleList.find((r) => r.code === "cmty_owner");
-                const customRole = roleList.find(
-                  (r) => r.code !== "cmty_member" && r.code !== "cmty_admin" && r.code !== "cmty_owner",
-                );
-                const adminRole = roleList.find((r) => r.code === "cmty_admin");
-                const picked = ownerRole || customRole || adminRole || roleList[0];
-                const rawCode = picked?.code || m.roleCodes?.[m.roleCodes.length - 1] || "cmty_member";
-                const isBuiltIn =
-                  rawCode === "cmty_owner" ||
-                  rawCode === "cmty_admin" ||
-                  rawCode === "cmty_member";
-                return {
-                  id: m.userId,
-                  name,
-                  avatar: Array.from(name.trim())[0] || "M",
-                  avatarUrl: m.avatar || resolved?.avatar,
-                  color: pickAvatarColor(m.userId),
-                  roleCode: isBuiltIn ? mapRoleCode(rawCode) : rawCode,
-                  roleName: picked?.name || undefined,
-                };
-              }),
+              rawMembers.map((m) => mapCmtyMemberToCosmosMember(m, profileMap.get(m.userId))),
             );
           }
         } else {
@@ -1357,6 +1488,7 @@ export function useMistoSdkSync() {
       loadedChannelIdRef.current = activeChannelId;
       latestChannelSeqRef.current = cached.maxSeq;
       setChannelMessages(cached.messages);
+      setChannelMessagesOwnerId(activeChannelId);
       setChannelHasMore(cached.hasMore);
       void client.cmch.enterChannel(activeChannelId).catch(() => {});
       if (cached.maxSeq > 0) {
@@ -1400,6 +1532,7 @@ export function useMistoSdkSync() {
     loadedChannelIdRef.current = "";
     latestChannelSeqRef.current = 0;
     setChannelMessages([]);
+    setChannelMessagesOwnerId("");
     setChannelHasMore(false);
     void (async () => {
       try {
@@ -1413,6 +1546,7 @@ export function useMistoSdkSync() {
           loadedChannelIdRef.current = activeChannelId;
           latestChannelSeqRef.current = maxSeq;
           setChannelMessages(messages);
+          setChannelMessagesOwnerId(activeChannelId);
           setChannelHasMore(hasMore);
           setChannelSnapshotCache(activeChannelId, { messages, hasMore, maxSeq });
           backfillProfiles(missingProfileIds);
@@ -1424,6 +1558,7 @@ export function useMistoSdkSync() {
         if (!cancelled) {
           loadedChannelIdRef.current = activeChannelId;
           setChannelMessages([]);
+          setChannelMessagesOwnerId(activeChannelId);
           setChannelHasMore(false);
         }
       }
@@ -1431,7 +1566,15 @@ export function useMistoSdkSync() {
     return () => {
       cancelled = true;
     };
-  }, [client, user, activeChannelId, setChannelMessages, setChannelHasMore, setChannels]);
+  }, [
+    client,
+    user,
+    activeChannelId,
+    setChannelMessages,
+    setChannelMessagesOwnerId,
+    setChannelHasMore,
+    setChannels,
+  ]);
 
     // 4. 实时推送监听：社群频道增量推送（channel:unread + pull）、1v1 私聊消息、站内通知、1v1 RTC 来电
   useEffect(() => {
@@ -1670,7 +1813,28 @@ export function useMistoSdkSync() {
     };
     client.cmty.on("channel:read", onChannelRead);
 
-    // 社群成员变动事件：实时同步社群总成员数，并顺带校准当前社群在线人数
+    const memberChangeDebouncer = createCommunityMemberChangeDebouncer(1000);
+
+    const refreshCosmosPresenceSnapshot = (cmtyId: string) => {
+      if (!cmtyId || disposed) return;
+      void syncCommunityMembersAndOnline(client, cmtyId)
+        .then((snap) => {
+          if (disposed) return;
+          if (typeof snap.onlineCount === "number") {
+            setCosmosList((prev) =>
+              prev.map((c) => (c.key === cmtyId ? { ...c, online: snap.onlineCount! } : c)),
+            );
+          }
+          if (snap.members && activeCosmosKeyRef.current === cmtyId) {
+            setMembers(snap.members);
+          }
+        })
+        .catch(() => {
+          /* 社群非成员或短暂网络抖动时保留上次快照 */
+        });
+    };
+
+    // 社群成员变动事件（CMTY/s_memberChanged）：立即对齐成员总数，并对当前停留社群做 ~1s 防抖重拉首页成员与在线人数
     const onMemberChanged = (event: {
       communityId?: string;
       memberCount?: number;
@@ -1683,15 +1847,11 @@ export function useMistoSdkSync() {
         );
       }
       if (cmtyId === activeCosmosKeyRef.current) {
-        void client.cmty
-          .onlineCount(cmtyId)
-          .then((res) => {
-            if (disposed || typeof res?.onlineCount !== "number") return;
-            setCosmosList((prev) =>
-              prev.map((c) => (c.key === cmtyId ? { ...c, online: res.onlineCount } : c)),
-            );
-          })
-          .catch(() => {});
+        memberChangeDebouncer.schedule(cmtyId, () => {
+          if (activeCosmosKeyRef.current === cmtyId) {
+            refreshCosmosPresenceSnapshot(cmtyId);
+          }
+        });
       }
     };
     client.cmty.on("member:changed", onMemberChanged);
@@ -1717,7 +1877,8 @@ export function useMistoSdkSync() {
     };
     client.cmty.on("voice:stateChanged", onVoiceStateChanged);
 
-    // 状态边界（重连 / 新加好友 / 离线补拉新会话）单次主动校准在线态，同时联动私聊列表与社群成员列表
+    // 好友/私聊状态边界（重连 / 新加好友 / 离线补拉新会话）单次主动校准在线态。
+    // 严守 SDK 边界：CONTACT 在线查询与 contact:presence 仅作用于好友/私聊（dmPeers），禁止写入社群成员栏（cosmosMembersAtom）。
     const calibrateOnlineUsers = (rawUserIds: string[]) => {
       if (disposed) return;
       const ids = Array.from(new Set(rawUserIds.map((id) => id.trim()).filter(Boolean)));
@@ -1733,17 +1894,6 @@ export function useMistoSdkSync() {
             if (p.online === val) return p;
             changed = true;
             return { ...p, online: val };
-          });
-          return changed ? next : prev;
-        });
-        setMembers((prev) => {
-          let changed = false;
-          const next = prev.map((m) => {
-            if (!statusMap.has(m.id)) return m;
-            const val = Boolean(statusMap.get(m.id));
-            if (m.online === val) return m;
-            changed = true;
-            return { ...m, online: val };
           });
           return changed ? next : prev;
         });
@@ -1779,10 +1929,6 @@ export function useMistoSdkSync() {
       setDmPeers((prev) => {
         if (!prev.some((p) => p.id === uid)) return prev;
         return prev.map((p) => (p.id === uid ? { ...p, online: nextOnline } : p));
-      });
-      setMembers((prev) => {
-        if (!prev.some((m) => m.id === uid)) return prev;
-        return prev.map((m) => (m.id === uid ? { ...m, online: nextOnline } : m));
       });
     };
     client.contact.on("contact:presence", onContactPresence);
@@ -1908,6 +2054,21 @@ export function useMistoSdkSync() {
         ];
       });
       applyUserProfileUpdate(uid, c?.nickname, nextAvatar);
+      if (!c?.remark?.trim() && (!isRealNickname(c?.nickname, uid) || !nextAvatar)) {
+        void resolveUserProfiles(client, [uid])
+          .then((map) => {
+            if (disposed) return;
+            const resolved = map.get(uid);
+            if (!resolved) return;
+            const liveNick = isRealNickname(resolved.nickname, uid)
+              ? resolved.nickname.trim()
+              : undefined;
+            if (liveNick || resolved.avatar) {
+              applyUserProfileUpdate(uid, liveNick, resolved.avatar);
+            }
+          })
+          .catch(() => {});
+      }
       // 新增或更新好友时若推送未携带准确在线态，主动查一次当前在线快照
       if (nextOnline === undefined) {
         calibrateOnlineUsers([uid]);
@@ -1926,18 +2087,32 @@ export function useMistoSdkSync() {
       const r = event?.request;
       if (!r?.requestId) return;
       const id = String(r.requestId);
+      const requesterId = r.requesterId || "";
       setFriendRequests((prev) => {
         if (prev.some((item) => item.id === id)) return prev;
         return [
           {
             id,
-            requesterId: r.requesterId || "",
-            name: r.requesterName || r.requesterId || "新朋友",
+            requesterId,
+            name: r.requesterName || requesterId || "新朋友",
             note: r.message || "请求添加你为好友",
           },
           ...prev,
         ];
       });
+      if (requesterId && !isRealNickname(r.requesterName, requesterId)) {
+        void resolveUserProfiles(client, [requesterId])
+          .then((map) => {
+            if (disposed) return;
+            const resolved = map.get(requesterId);
+            if (!resolved || !isRealNickname(resolved.nickname, requesterId)) return;
+            const liveNick = resolved.nickname.trim();
+            setFriendRequests((prev) =>
+              prev.map((item) => (item.id === id ? { ...item, name: liveNick } : item)),
+            );
+          })
+          .catch(() => {});
+      }
     };
     client.contact.on("contact:request", onContactRequest);
 
@@ -1980,17 +2155,7 @@ export function useMistoSdkSync() {
     const refreshActiveCosmosOnline = () => {
       const key = activeCosmosKeyRef.current;
       if (!key || disposed) return;
-      void client.cmty
-        .onlineCount(key)
-        .then((res) => {
-          if (disposed || typeof res?.onlineCount !== "number") return;
-          setCosmosList((prev) =>
-            prev.map((c) => (c.key === key ? { ...c, online: res.onlineCount } : c)),
-          );
-        })
-        .catch(() => {
-          /* 忽略重连补齐失败 */
-        });
+      refreshCosmosPresenceSnapshot(key);
     };
 
     let wasOnline = client.connection.getSnapshot().availability === "online";
@@ -2039,7 +2204,13 @@ export function useMistoSdkSync() {
         msg.serverMsgId ||
         msg.clientMsgId ||
         (msg.conversationSeq ? `cm_${msg.conversationSeq}` : `cm_live_${Date.now()}`);
-      const text = msg.recalled ? "消息已撤回" : extractPayloadText(msg.payload);
+      const replyMeta = msg.recalled ? {} : extractReplyFromPayload(msg.payload);
+      const imgMeta = msg.recalled ? {} : extractImagePayload(msg.payload);
+      const text = msg.recalled
+        ? "消息已撤回"
+        : imgMeta.imageUrl
+          ? "[图片]"
+          : extractPayloadText(msg.payload);
       const time = formatShortTime(msg.sendTime);
       const cached = client.user.getCachedProfile(senderId);
       const author =
@@ -2073,6 +2244,8 @@ export function useMistoSdkSync() {
                   ...m,
                   seq: seq > 0 ? seq : m.seq,
                   sentAtMs: msg.sendTime || m.sentAtMs,
+                  quote: m.quote ?? replyMeta.quote,
+                  replyToId: m.replyToId ?? replyMeta.replyToId,
                   ...(msg.recalled ? { recalled: true, text: "消息已撤回" } : {}),
                 };
               })
@@ -2091,10 +2264,31 @@ export function useMistoSdkSync() {
             role: "",
             time,
             text,
+            ...(replyMeta.quote ? { quote: replyMeta.quote } : {}),
+            ...(replyMeta.replyToId ? { replyToId: replyMeta.replyToId } : {}),
+            ...imgMeta,
+            ...(imgMeta.imageUrl ? { isImage: true } : {}),
             recalled: Boolean(msg.recalled),
           };
           return [...prev, next].sort(compareChannelMessageOrder);
         });
+
+        // 可见即上报（对齐 im-web）：正在查看该活跃频道时，把已展示的最新 seq（含本端刚发出的消息）
+        // 上报服务端已读游标，使自发消息与他人新消息都不会被算进未读。markRead 服务端幂等单调，可安全频繁调用。
+        if (seq > 0) {
+          const isViewingActiveChannel =
+            spaceTabRef.current === "channel" &&
+            !hubOpenRef.current &&
+            drawerRef.current === null &&
+            (typeof document === "undefined" || (!document.hidden && document.hasFocus()));
+          if (isViewingActiveChannel) {
+            void client.cmch.markRead(targetChannelId, seq).catch(() => {});
+            updateStoredChannelUnread(user.userId, targetChannelId, 0);
+            setChannels((prev) =>
+              prev.map((c) => (c.id === targetChannelId && c.unread ? { ...c, unread: 0 } : c)),
+            );
+          }
+        }
 
         // 若发件人资料未命中缓存，异步补齐真实昵称与头像
         if (!cached?.nickname && !isMe) {
@@ -2187,6 +2381,7 @@ export function useMistoSdkSync() {
         isKnownSelfMessageId(msg.clientMsgId);
       // 实时频道图片同样是标准 IMAGE 消息，首帧就带上原图/缩略图与加密元数据，避免等历史重拉才显示。
       const imgMeta = msg.recalled ? {} : extractImagePayload(msg.payload);
+      const replyMeta = msg.recalled ? {} : extractReplyFromPayload(msg.payload);
 
       if (
         msg.to === activeChannelIdRef.current ||
@@ -2210,6 +2405,8 @@ export function useMistoSdkSync() {
               role: "",
               time,
               text: imgMeta.imageUrl ? "[图片]" : text,
+              ...(replyMeta.quote ? { quote: replyMeta.quote } : {}),
+              ...(replyMeta.replyToId ? { replyToId: replyMeta.replyToId } : {}),
               ...imgMeta,
               ...(imgMeta.imageUrl ? { isImage: true } : {}),
             },
@@ -2242,6 +2439,8 @@ export function useMistoSdkSync() {
             sentAtMs: msg.sendTime || Date.now(),
             from: (isMe ? "me" : "peer") as "me" | "peer",
             text: imgMeta.imageUrl ? displayPreview : text,
+            ...(replyMeta.quote ? { quote: replyMeta.quote } : {}),
+            ...(replyMeta.replyToId ? { replyToId: replyMeta.replyToId } : {}),
             ...imgMeta,
             time,
             ...(callRecord ? { callKind: callRecord.kind, callStatus: callRecord.status } : {}),
@@ -2438,6 +2637,7 @@ export function useMistoSdkSync() {
 
     return () => {
       disposed = true;
+      memberChangeDebouncer.cancelAll();
       unsubProfileChanged();
       client.contact.off("contact:presence", onContactPresence);
       client.contact.off("contact:updated", onContactUpdated);

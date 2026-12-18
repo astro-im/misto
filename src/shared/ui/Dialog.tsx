@@ -96,7 +96,7 @@ export function Dialog({
 
         <div
           className={cn(
-            "px-4 sm:px-5 py-4 sm:py-[18px] flex-1 min-h-0 overflow-y-auto flex flex-col gap-3.5",
+            "px-4 sm:px-5 py-4 sm:py-[18px] flex-1 min-h-0 overflow-y-auto flex flex-col gap-3.5 [&>*]:shrink-0",
             bodyClassName,
           )}
         >

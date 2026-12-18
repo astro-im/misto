@@ -176,12 +176,16 @@ export function CosmosBriefView({
   const showAdminTodo =
     (canApproveJoin && joinRequests.length > 0) || (canManagePosts && pendingReviewPostsCount > 0);
   const totalMemberCount = current.members || members.length;
-  const totalOnlineCount = current.online || members.length;
+  const totalOnlineCount = current.joined
+    ? Math.max(0, current.online)
+    : members.filter((m) => m.online === true).length;
 
-  // 优先展示有自定义头衔或管理身份的活跃成员
+  // 优先展示当前在线成员，再按自定义头衔或管理身份排序
   const highlightedMembers = members
     .slice()
     .sort((a, b) => {
+      const onlineDiff = Number(b.online === true) - Number(a.online === true);
+      if (onlineDiff !== 0) return onlineDiff;
       const rank = (code: string, name?: string) =>
         code === "owner" ? 4 : code === "admin" ? 3 : name && name !== "社群成员" ? 2 : 1;
       return rank(b.roleCode, b.roleName) - rank(a.roleCode, a.roleName);
@@ -610,13 +614,21 @@ export function CosmosBriefView({
                   key={m.id}
                   className="flex items-center gap-2 rounded-[11px] border border-[var(--e-border)] bg-[var(--e-surface)] px-2.5 py-2"
                 >
-                  <MistoAvatar
-                    src={m.avatarUrl}
-                    fallback={m.avatar}
-                    bg={m.color}
-                    alt={m.name}
-                    className="h-7 w-7 shrink-0 rounded-full text-[11px]"
-                  />
+                  <div className="relative shrink-0">
+                    <MistoAvatar
+                      src={m.avatarUrl}
+                      fallback={m.avatar}
+                      bg={m.color}
+                      alt={m.name}
+                      className="h-7 w-7 rounded-full text-[11px]"
+                    />
+                    <span
+                      title={m.online ? "在线" : "离线"}
+                      className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--e-surface)] ${
+                        m.online ? "bg-[var(--e-online)]" : "bg-[var(--e-border-strong)]"
+                      }`}
+                    />
+                  </div>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[12px] font-semibold text-[var(--e-ink)]">
                       {m.name}

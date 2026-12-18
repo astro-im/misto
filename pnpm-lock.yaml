@@ -122,7 +122,7 @@ packages:
       protobufjs: ^6.11.4 || ^7.0.0
 
   '@astro/sdk@file:vendor/astro-sdk-1.1.5.tgz':
-    resolution: {integrity: sha512-ayyR+SYZuX4XxLJed+yt2KQhYcU9KNiVv+eFRx3dtAiLmLczwLLfYbIOixvTVGniuMwT2DjGW7+Us6neV38NbQ==, tarball: file:vendor/astro-sdk-1.1.5.tgz}
+    resolution: {integrity: sha512-a7nrMvz+Pxk4nyeNCpNF+ZWFTGlTUuG2Mv0ZKqe5xt7kXlTOEFXeru9qrHGdOtvv5Pv5mk58pJFXH9AuGhsvyQ==, tarball: file:vendor/astro-sdk-1.1.5.tgz}
     version: 1.1.5
     engines: {node: '>=14.0.0'}
     peerDependencies:

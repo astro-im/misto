@@ -26,12 +26,14 @@ import {
 import { useMistoT } from "@/shared/i18n/messages";
 import { featureFlags } from "@/shared/config/features";
 import { BACK_PRIORITY, useBackGuard, useBackLayer } from "@/shared/lib/backNavigation";
+import { AmbientBackdrop } from "@/shared/ui/AmbientBackdrop";
 import { Button } from "@/shared/ui/Button";
 import { MistoAvatar } from "@/shared/ui/MistoAvatar";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
 import { bridgeSubmitReport } from "@/adapters/sdk/mistoBridge";
 import { useMistoSdkSync } from "@/adapters/sdk/mistoSdkSync";
 import { hasPermission } from "@/features/cosmos/permissions";
+import { pickInitialChannelId } from "@/features/cosmos/channelSelection";
 import {
   activeChannelIdAtom,
   activeCosmosKeyAtom,
@@ -113,6 +115,15 @@ function MistoShellInner() {
 
   const openDiscoverRef = useRef<() => void>(() => {});
   const openCreateRef = useRef<() => void>(() => {});
+  const shellRootRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+
+  // 切换大厅 / 社群 / 顶部页签时，强制归零外层壳体、主工作区与 window 滚动偏移，防止顶栏被任何子元素滚动顶出视口
+  useEffect(() => {
+    if (shellRootRef.current) shellRootRef.current.scrollTop = 0;
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+    if (typeof window !== "undefined") window.scrollTo(0, 0);
+  }, [hubOpen, coldStart, activeCosmosKey, spaceTab]);
   const deepLinkCosmosRef = useRef<string>("");
 
   // 支持从邀请页跳回时通过 ?cosmos=<id> 直达目标社群
@@ -125,13 +136,17 @@ function MistoShellInner() {
       setActiveCosmosKey(targetCosmos);
       setColdStart(false);
       setHubOpen(false);
+      // 与「社群大厅进入」「切换器进入」保持一致：直达社群时重置页签与当前频道，
+      // 否则从语音房/论坛页跳到邀请页再回来，会带着旧页签落进新社群的语音房。
+      setSpaceTab("channel");
+      setActiveChannelId("");
       params.delete("cosmos");
       const nextUrl = params.toString()
         ? `${window.location.pathname}?${params.toString()}`
         : window.location.pathname;
       window.history.replaceState({}, "", nextUrl);
     }
-  }, [setActiveCosmosKey, setColdStart]);
+  }, [setActiveChannelId, setActiveCosmosKey, setColdStart, setSpaceTab]);
 
   useEffect(() => {
     const pending = deepLinkCosmosRef.current;
@@ -256,20 +271,18 @@ function MistoShellInner() {
     return <MistoShellSkeleton />;
   }
 
+  const isFixedChannelLayout = !hubOpen && !coldStart && spaceTab === "channel";
+
   return (
-    <div className="relative flex h-dvh flex-col overflow-hidden bg-[var(--e-bg)] text-[var(--e-ink)]">
-      {/* 晨雾双柔光晕 */}
-      <div
-        className="pointer-events-none absolute -top-24 right-8 h-[560px] w-[560px] rounded-full opacity-90 blur-2xl"
-        style={{ background: "var(--e-aura-1)" }}
-      />
-      <div
-        className="pointer-events-none absolute -bottom-28 left-1/5 h-[500px] w-[500px] rounded-full opacity-85 blur-2xl"
-        style={{ background: "var(--e-aura-2)" }}
-      />
+    <div
+      ref={shellRootRef}
+      className="relative flex h-dvh flex-col overflow-clip bg-[var(--e-bg)] text-[var(--e-ink)]"
+    >
+      {/* 晨雾星轨全域环境背景层（独立裁剪，不撑大主壳体 scrollHeight） */}
+      <AmbientBackdrop mode="contained" />
 
       {/* 纯顶部极简导航（桌面端居中三栏，移动端精简顶栏 + 底部导航栏） */}
-      <header className="relative z-20 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--e-border)] bg-[var(--e-glass)] px-3 backdrop-blur-xl sm:px-5 md:grid md:h-16 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:gap-3 md:px-6">
+      <header className="relative z-20 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--e-border)] bg-[var(--e-header-glass)] px-3 shadow-[0_1px_2px_rgba(16,22,48,0.03)] backdrop-blur-2xl sm:px-5 md:grid md:h-16 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:gap-3 md:px-6">
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
@@ -290,6 +303,7 @@ function MistoShellInner() {
             onOpenDiscoverRef={openDiscoverRef}
             onOpenCreateRef={openCreateRef}
             onEnterCosmos={(key) => {
+              if (key !== activeCosmosKey) setActiveChannelId("");
               setActiveCosmosKey(key);
               setColdStart(false);
               setHubOpen(false);
@@ -332,6 +346,12 @@ function MistoShellInner() {
                   type="button"
                   onClick={() => {
                     setHubOpen(false);
+                    if (
+                      t.key === "channel" &&
+                      channels.some((c) => c.id === activeChannelId && c.channelType === "voice")
+                    ) {
+                      setActiveChannelId(pickInitialChannelId(channels));
+                    }
                     setSpaceTab(t.key);
                   }}
                   className={`inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs transition sm:px-3.5 ${
@@ -444,13 +464,19 @@ function MistoShellInner() {
       {/* 新消息实时顶部浮窗 */}
       <IncomingMessageBanner />
 
-      {/* 主工作区（不设独立 z-index 层叠上下文，确保移动端侧滑抽屉可完整覆盖顶栏与底栏） */}
-      <main className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+      {/* 主工作区（频道页自身三栏独立滚动，外层锁定 overflow-hidden；其余长文档页允许纵向滚动） */}
+      <main
+        ref={mainRef}
+        className={`relative z-10 flex min-h-0 flex-1 flex-col ${
+          isFixedChannelLayout ? "overflow-hidden" : "overflow-y-auto"
+        }`}
+      >
         {hubOpen ? (
           <CosmosHubView
             onOpenCreate={() => openCreateRef.current()}
             onOpenDiscover={() => openDiscoverRef.current()}
             onEnterCosmos={(key) => {
+              if (key !== activeCosmosKey) setActiveChannelId("");
               setActiveCosmosKey(key);
               setColdStart(false);
               setHubOpen(false);
@@ -471,14 +497,8 @@ function MistoShellInner() {
         ) : spaceTab === "channel" ? (
           <ChannelWorkspace
             onOpenReport={(t) => setReportTarget(t)}
-            onOpenAi={(prefill) => {
-              const mode =
-                prefill?.includes("干货") || prefill?.includes("草稿")
-                  ? "chatToPost"
-                  : prefill?.includes("总结") || prefill?.includes("摘要")
-                    ? "summarize"
-                    : "chat";
-              setAiPanelRequest({ mode, prompt: prefill, nonce: Date.now() });
+            onOpenAi={(req) => {
+              setAiPanelRequest({ ...req, nonce: Date.now() });
             }}
             onOpenManageChannels={() => openManage("channels")}
           />
@@ -517,6 +537,12 @@ function MistoShellInner() {
                 type="button"
                 onClick={() => {
                   setHubOpen(false);
+                  if (
+                    item.key === "channel" &&
+                    channels.some((c) => c.id === activeChannelId && c.channelType === "voice")
+                  ) {
+                    setActiveChannelId(pickInitialChannelId(channels));
+                  }
                   setSpaceTab(item.key);
                 }}
                 className={`relative flex min-w-[60px] cursor-pointer flex-col items-center gap-0.5 rounded-xl px-3 py-1 text-[11px] transition ${

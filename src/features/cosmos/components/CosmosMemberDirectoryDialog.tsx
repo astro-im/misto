@@ -15,8 +15,14 @@ import {
 import { Dialog } from "@/shared/ui/Dialog";
 import { Button } from "@/shared/ui/Button";
 import { MistoAvatar } from "@/shared/ui/MistoAvatar";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
-import { pickAvatarColor } from "@/adapters/sdk/mistoSdkSync";
+import {
+  pickAvatarColor,
+  resolveUserProfiles,
+  type ResolvedUserProfile,
+} from "@/adapters/sdk/mistoSdkSync";
+import { createCommunityMemberChangeDebouncer } from "@/features/cosmos/communityPresence";
 import { resolveCommunityRoleName, type CosmosRole } from "@/features/cosmos/permissions";
 import { drawerAtom } from "@/shared/state/appAtoms";
 import {
@@ -105,9 +111,12 @@ export function CosmosMemberDirectoryDialog({
 
   const [keywordInput, setKeywordInput] = useState("");
   const [keyword, setKeyword] = useState("");
+  const [onlineFilter, setOnlineFilter] = useState<"all" | "online" | "offline">("all");
   const [page, setPage] = useState(1);
   const [rows, setRows] = useState<CmtyMemberRow[]>([]);
+  const [profileMap, setProfileMap] = useState<Map<string, ResolvedUserProfile>>(new Map());
   const [total, setTotal] = useState(0);
+  const [onlineCount, setOnlineCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -123,11 +132,14 @@ export function CosmosMemberDirectoryDialog({
     if (!open || !communityId) return;
     if (!client) {
       const q = keyword.toLowerCase();
-      const filtered = cachedMembers.filter((m) =>
-        q ? m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) : true,
-      );
+      const filtered = cachedMembers.filter((m) => {
+        if (onlineFilter === "online" && !m.online) return false;
+        if (onlineFilter === "offline" && m.online) return false;
+        return q ? m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) : true;
+      });
       const start = (page - 1) * PAGE_SIZE;
       setTotal(filtered.length);
+      setOnlineCount(cachedMembers.filter((m) => m.online).length);
       setRows(
         filtered.slice(start, start + PAGE_SIZE).map((m) => ({
           userId: m.id,
@@ -135,6 +147,7 @@ export function CosmosMemberDirectoryDialog({
           avatar: m.avatarUrl,
           role: m.roleCode === "owner" ? 2 : m.roleCode === "admin" ? 1 : 0,
           roleCodes: [m.roleCode],
+          isOnline: m.online,
         })),
       );
       return;
@@ -142,31 +155,73 @@ export function CosmosMemberDirectoryDialog({
 
     setLoading(true);
     try {
-      const res = await client.cmty.listMembers({
-        communityId,
-        keyword: keyword || undefined,
-        page,
-        pageSize: PAGE_SIZE,
-      });
-      setRows(res.members ?? []);
-      setTotal(res.total ?? (res.members?.length ?? 0));
+      const [membersRes, countRes] = await Promise.allSettled([
+        client.cmty.listMembers({
+          communityId,
+          keyword: keyword || undefined,
+          isOnline: onlineFilter === "all" ? undefined : onlineFilter === "online",
+          sortBy: "onlineFirst",
+          page,
+          pageSize: PAGE_SIZE,
+        }),
+        client.cmty.onlineCount(communityId),
+      ]);
+      if (countRes.status === "fulfilled" && typeof countRes.value?.onlineCount === "number") {
+        setOnlineCount(Math.max(0, countRes.value.onlineCount));
+      }
+      if (membersRes.status === "fulfilled") {
+        const list = membersRes.value.members ?? [];
+        setRows(list);
+        setTotal(membersRes.value.total ?? list.length);
+        const profiles = await resolveUserProfiles(
+          client,
+          list.map((item) => item.userId),
+        );
+        setProfileMap(profiles);
+      } else {
+        setRows([]);
+      }
     } catch {
       setRows([]);
     } finally {
       setLoading(false);
     }
-  }, [cachedMembers, client, communityId, keyword, open, page]);
+  }, [cachedMembers, client, communityId, keyword, onlineFilter, open, page]);
 
   useEffect(() => {
     void fetchMembers();
   }, [fetchMembers]);
+
+  // 弹窗打开期间监听 CMTY/s_memberChanged，按 ~1s 防抖刷新当前页成员快照；关闭时立即注销
+  useEffect(() => {
+    if (!open || !client || !communityId) return;
+    const debouncer = createCommunityMemberChangeDebouncer(1000);
+    const onMemberChanged = (event: { communityId?: string }) => {
+      if (event?.communityId === communityId) {
+        debouncer.schedule(communityId, () => {
+          void fetchMembers();
+        });
+      }
+    };
+    client.cmty.on("member:changed", onMemberChanged);
+    return () => {
+      debouncer.cancelAll();
+      client.cmty.off("member:changed", onMemberChanged);
+    };
+  }, [client, communityId, fetchMembers, open]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const rangeStart = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const rangeEnd = Math.min(total, page * PAGE_SIZE);
 
   function startDirectChat(m: CmtyMemberRow) {
-    const displayName = m.nickname?.trim() || m.userId;
+    const resolved = profileMap.get(m.userId);
+    const liveName =
+      resolved?.nickname?.trim() && resolved.nickname.trim() !== m.userId
+        ? resolved.nickname.trim()
+        : "";
+    const displayName = liveName || m.nickname?.trim() || m.userId;
+    const avatarUrl = resolved?.avatar || m.avatar;
     const exists = peers.find((p) => p.id === m.userId);
     if (!exists) {
       setPeers((prev) => [
@@ -175,7 +230,7 @@ export function CosmosMemberDirectoryDialog({
           conversationId: user ? [user.userId, m.userId].sort().join(":") : undefined,
           name: displayName,
           avatar: Array.from(displayName)[0]?.toUpperCase() || "M",
-          avatarUrl: m.avatar,
+          avatarUrl,
           color: pickAvatarColor(m.userId),
           online: false,
           pinned: false,
@@ -198,7 +253,11 @@ export function CosmosMemberDirectoryDialog({
       open={open}
       onClose={onClose}
       title={`${communityName} · 成员列表`}
-      subtitle={`共 ${total.toLocaleString()} 位成员`}
+      subtitle={
+        onlineCount !== null
+          ? `共 ${total.toLocaleString()} 位成员 · ${onlineCount.toLocaleString()} 人在线`
+          : `共 ${total.toLocaleString()} 位成员`
+      }
       size="lg"
       bodyClassName="p-0 overflow-hidden gap-0"
     >
@@ -224,15 +283,29 @@ export function CosmosMemberDirectoryDialog({
               </button>
             )}
           </div>
-          <div className="flex items-center justify-between text-[11.5px] text-[var(--e-muted)]">
-            <span>
-              {keyword ? `搜索「${keyword}」匹配 ${total.toLocaleString()} 人` : `全部成员 · ${total.toLocaleString()} 人`}
-            </span>
-            {total > 0 && (
-              <span className="tabular-nums">
-                第 {rangeStart}–{rangeEnd} 位
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--e-muted)]">
+            <SegmentedControl
+              value={onlineFilter}
+              onChange={(v) => {
+                setOnlineFilter(v);
+                setPage(1);
+              }}
+              options={[
+                { value: "all", label: "全部" },
+                { value: "online", label: onlineCount !== null ? `在线 (${onlineCount})` : "在线" },
+                { value: "offline", label: "离线" },
+              ]}
+            />
+            <div className="flex items-center gap-2">
+              <span>
+                {keyword ? `搜索「${keyword}」匹配 ${total.toLocaleString()} 人` : `共 ${total.toLocaleString()} 人`}
               </span>
-            )}
+              {total > 0 && (
+                <span className="tabular-nums">
+                  · 第 {rangeStart}–{rangeEnd} 位
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
@@ -266,7 +339,14 @@ export function CosmosMemberDirectoryDialog({
           ) : (
             <div className="space-y-2">
               {rows.map((m) => {
-                const displayName = m.nickname?.trim() || m.userId;
+                const resolved = profileMap.get(m.userId);
+                const liveName =
+                  resolved?.nickname?.trim() && resolved.nickname.trim() !== m.userId
+                    ? resolved.nickname.trim()
+                    : "";
+                const displayName = liveName || m.nickname?.trim() || m.userId;
+                const avatarSrc = resolved?.avatar || m.avatar;
+                const isOnline = m.isOnline === true;
                 const roleCode = resolveRoleCode(m, roles, ownerId);
                 const roleLabel = resolveCommunityRoleName(roles, roleCode);
                 const joinedDate = formatJoinedDate(m.joinedAt);
@@ -278,19 +358,27 @@ export function CosmosMemberDirectoryDialog({
                     className="group flex items-center justify-between gap-3 rounded-[14px] border border-[var(--e-border)] bg-[var(--e-surface)] px-3.5 py-2.5 transition hover:border-[var(--e-accent)]/35 hover:shadow-[0_4px_14px_rgba(20,22,31,0.04)]"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <MistoAvatar
-                        src={m.avatar}
-                        fallback={Array.from(displayName)[0]?.toUpperCase() || "M"}
-                        bg={pickAvatarColor(m.userId)}
-                        alt={displayName}
-                        className={`h-10 w-10 shrink-0 rounded-full text-[13px] ${
-                          roleCode === "owner"
-                            ? "ring-2 ring-[#f59e0b]/45 ring-offset-1 ring-offset-[var(--e-surface)]"
-                            : roleCode === "admin"
-                              ? "ring-2 ring-[var(--e-accent)]/35 ring-offset-1 ring-offset-[var(--e-surface)]"
-                              : ""
-                        }`}
-                      />
+                      <div className="relative shrink-0">
+                        <MistoAvatar
+                          src={avatarSrc}
+                          fallback={Array.from(displayName)[0]?.toUpperCase() || "M"}
+                          bg={pickAvatarColor(m.userId)}
+                          alt={displayName}
+                          className={`h-10 w-10 rounded-full text-[13px] ${
+                            roleCode === "owner"
+                              ? "ring-2 ring-[#f59e0b]/45 ring-offset-1 ring-offset-[var(--e-surface)]"
+                              : roleCode === "admin"
+                                ? "ring-2 ring-[var(--e-accent)]/35 ring-offset-1 ring-offset-[var(--e-surface)]"
+                                : ""
+                          }`}
+                        />
+                        <span
+                          title={isOnline ? "在线" : "离线"}
+                          className={`absolute right-0 bottom-0 h-3 w-3 rounded-full ring-2 ring-[var(--e-surface)] ${
+                            isOnline ? "bg-[var(--e-online)]" : "bg-[var(--e-border-strong)]"
+                          }`}
+                        />
+                      </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate text-[13.5px] font-semibold text-[var(--e-ink)]">
@@ -307,6 +395,15 @@ export function CosmosMemberDirectoryDialog({
                             {roleCode === "owner" && <Crown className="h-2.5 w-2.5" />}
                             {roleCode === "admin" && <Shield className="h-2.5 w-2.5" />}
                             <span>{roleLabel}</span>
+                          </span>
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                              isOnline
+                                ? "bg-[var(--e-success-soft)] text-[var(--e-success)]"
+                                : "bg-[var(--e-subtle)] text-[var(--e-muted)]"
+                            }`}
+                          >
+                            {isOnline ? "在线" : "离线"}
                           </span>
                         </div>
                         {joinedDate && (

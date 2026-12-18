@@ -15,9 +15,16 @@ export interface NotifPreferences {
   dnd: boolean;
 }
 
+import type { AiChatTurnSeed } from "@/features/ai/aiChannelContext";
+
 export interface AiPanelRequest {
   mode?: "chat" | "summarize" | "chatToPost";
   prompt?: string;
+  cmtyId?: string;
+  channelId?: string;
+  channelName?: string;
+  recentTurns?: AiChatTurnSeed[];
+  turnsVerified?: boolean;
   nonce: number;
 }
 
