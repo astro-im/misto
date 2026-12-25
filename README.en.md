@@ -4,7 +4,7 @@
 
 Misto is a reference project for [AstroIM](https://github.com/astro-im): a Web client for interest communities, built with the public SDK [`astroim-sdk`](https://github.com/astro-im/astroim-sdk). It covers community channels, direct messages, long-form posts, and live voice.
 
-> **Website**：[https://astro-talk.org/](https://astro-talk.org/) · **中文官网**：[https://cn.astro-talk.org/](https://cn.astro-talk.org/) · **Live demo**：[https://misto.astro.codepixel.top/](https://misto.astro.codepixel.top/)  
+> **Website**：[https://astro-talk.org/](https://astro-talk.org/) · **中文官网**：[https://cn.astro-talk.org/](https://cn.astro-talk.org/) · **Live demo**：[https://misto.codepixel.top/](https://misto.codepixel.top/)  
 > **SDK**：[astro-im/astroim-sdk](https://github.com/astro-im/astroim-sdk) · **Architecture playbook**：[im-architecture-playbook](https://github.com/astro-im/im-architecture-playbook)
 
 ---
@@ -54,7 +54,7 @@ Foreground alerts use an in-app toast. Background alerts use a browser notificat
 
 ## Demo and contact
 
-The demo runs in desktop and mobile browsers: [https://misto.astro.codepixel.top/](https://misto.astro.codepixel.top/)
+The demo runs in desktop and mobile browsers: [https://misto.codepixel.top/](https://misto.codepixel.top/)
 
 A local run needs an AstroIM app ID and Web client secret. Scan the AstroIM WeChat code and note `Misto`, email `contact@astro-talk.org`, or open an issue on this repository.
 

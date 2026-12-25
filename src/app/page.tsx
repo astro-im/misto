@@ -1,4 +1,4 @@
-/** Misto · 奇点俱乐部默认入口页。 */
+/** Misto · 奇点默认入口页。 */
 import { MistoShell } from "@/features/shell/MistoShell";
 
 export default function HomePage() {

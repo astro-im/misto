@@ -116,13 +116,13 @@ packages:
     resolution: {integrity: sha512-K1A6z8tS3XsmCMM86xoWdn7Fkdn9m6RSVtocUrJYIwZnFVkng/PvkEoWtOWmP+Scc6saYWHWZYbndEEXxl24jw==}
 
   '@astro/proto@file:vendor/astro-proto-1.1.5.tgz':
-    resolution: {integrity: sha512-zfrUClXn5DK3s2USjhiPDljJeI2hHk4wvolMSO6yTjiw6E4uhNUaa/9zWKmHixWzw9L6R8u57j7USLvwZLpyCQ==, tarball: file:vendor/astro-proto-1.1.5.tgz}
+    resolution: {integrity: sha512-g+PnVLH3CD7nFQHQH34jB4XEYxWZDWE7ZHvnZbHyXgfpw4O7LS/MGE8qfXuljaWCMcrwany7/S9QPXdglebYkg==, tarball: file:vendor/astro-proto-1.1.5.tgz}
     version: 1.1.5
     peerDependencies:
       protobufjs: ^6.11.4 || ^7.0.0
 
   '@astro/sdk@file:vendor/astro-sdk-1.1.5.tgz':
-    resolution: {integrity: sha512-a7nrMvz+Pxk4nyeNCpNF+ZWFTGlTUuG2Mv0ZKqe5xt7kXlTOEFXeru9qrHGdOtvv5Pv5mk58pJFXH9AuGhsvyQ==, tarball: file:vendor/astro-sdk-1.1.5.tgz}
+    resolution: {integrity: sha512-ILRMZx6uK23gU52iOjVFu8Ek0ZBHhoam0SPVDXcx4HjKgygAFvY9oFNNfuTvj7jzNHiyhgpAqdIsbE51fBdL6g==, tarball: file:vendor/astro-sdk-1.1.5.tgz}
     version: 1.1.5
     engines: {node: '>=14.0.0'}
     peerDependencies:

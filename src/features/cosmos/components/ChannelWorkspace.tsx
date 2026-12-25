@@ -458,7 +458,7 @@ export function ChannelWorkspace({
       await client.contact.addContact({
         targetValue: previewMember.id,
         channel: 10 as never, // AddChannel.CMTY_MEMBER
-        message: `来自奇点俱乐部的 ${myName} 请求添加你为好友`,
+        message: `来自奇点的 ${myName} 请求添加你为好友`,
       });
       setMemberPolicy((p) => ({ ...p, addingFriend: false, friendRequested: true }));
       notify(`已向 ${previewMember.name} 发送好友申请`);
@@ -2447,13 +2447,16 @@ export function ChannelWorkspace({
                           )}
                           {post.previewApproved ? (
                             <span className="rounded bg-[var(--e-success-soft)] px-1.5 py-0.5 text-[var(--e-success)]">
-                              已过审
+                              {t.forum.approvedBadge}
                             </span>
-                          ) : post.previewable ? (
-                            <span className="rounded bg-[rgba(217,119,6,0.12)] px-1.5 py-0.5 text-[#b45309]">
-                              待审核
+                          ) : (
+                            <span
+                              title={t.forum.pendingBadge}
+                              className="rounded bg-[var(--e-surface-soft)] px-1.5 py-0.5 text-[var(--e-text-3)]"
+                            >
+                              {t.forum.pendingBadge}
                             </span>
-                          ) : null}
+                          )}
                         </div>
                         <div className="line-clamp-2 text-[12.5px] font-semibold leading-snug text-[var(--e-ink)]">
                           {post.title}

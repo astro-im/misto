@@ -1,5 +1,5 @@
 "use client";
-/** 万人社群级帖子治理面板：按频道服务端游标分页拉取、待审核/精华/置顶筛选、搜索与审核治理操作。 */
+/** 万人社群级帖子治理面板：按频道服务端游标分页拉取、未开放对外预览/精华/置顶筛选、搜索与对外预览治理操作。 */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAtom, useSetAtom } from "jotai";
 import { FileText, RefreshCw, Search, X } from "lucide-react";
@@ -226,7 +226,9 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
           previewable: res.previewable,
           previewApproved: res.previewApproved,
         }));
-        setToast(res.previewApproved ? "已审核通过" : "已撤销过审");
+        setToast(
+          res.previewApproved ? "已开放对外预览" : "已关闭对外预览（仅群内可见）",
+        );
       } else if (kind === "pinned") {
         const res = await client.cmch.setArticlePinned(chId, {
           articleId: p.id,
@@ -331,7 +333,11 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
           onChange={setFilter}
           options={[
             { value: "all", label: `全部 (${items.length})` },
-            { value: "pending", label: pendingCount > 0 ? `待审核 (${pendingCount})` : "待审核" },
+            {
+              value: "pending",
+              label:
+                pendingCount > 0 ? `未开放对外预览 (${pendingCount})` : "未开放对外预览",
+            },
             { value: "pinned", label: "置顶" },
             { value: "essence", label: "精华" },
           ]}
@@ -360,13 +366,13 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
                   <span className="text-[13px] font-semibold text-[var(--e-text)]">{p.title}</span>
                   {p.previewApproved ? (
                     <span className="rounded bg-[var(--e-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--e-success)]">
-                      已过审
+                      已开放对外预览
                     </span>
-                  ) : p.previewable ? (
-                    <span className="rounded bg-[rgba(217,119,6,0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[#b45309]">
-                      待审核
+                  ) : (
+                    <span className="rounded bg-[var(--e-surface-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--e-text-3)]">
+                      未开放对外预览 / 仅群内可见
                     </span>
-                  ) : null}
+                  )}
                   {p.pinned && (
                     <span className="rounded bg-[var(--e-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--e-accent)]">
                       置顶
@@ -391,7 +397,7 @@ export function ManagePostsPanel({ channels, activeChannelId }: ManagePostsPanel
                   size="sm"
                   onClick={() => void runModAction(p, "approve")}
                 >
-                  {p.previewApproved ? "撤销过审" : "通过审核"}
+                  {p.previewApproved ? "关闭对外预览" : "开放对外预览"}
                 </Button>
                 <Button
                   variant={p.pinned ? "soft" : "ghost"}

@@ -6,7 +6,6 @@ import {
   Bookmark,
   CheckCircle2,
   ChevronLeft,
-  Clock,
   FileText,
   Flag,
   Heart,
@@ -417,17 +416,21 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
               : p,
           ),
         );
-        setToast(res.previewApproved ? "已审核通过该帖子" : "已撤销审核通过状态");
+        setToast(
+          res.previewApproved
+            ? "已开放该帖对外预览"
+            : "已关闭对外预览（当前仅群内可见）",
+        );
         return;
       } catch (err) {
-        setToast(err instanceof Error ? `审核操作失败：${err.message}` : "审核操作失败");
+        setToast(err instanceof Error ? `对外预览设置失败：${err.message}` : "对外预览设置失败");
         return;
       }
     }
     setPosts((prev) =>
       prev.map((p) => (p.id === post.id ? { ...p, previewApproved: nextApproved } : p)),
     );
-    setToast(nextApproved ? "已审核通过该帖子" : "已撤销审核通过状态");
+    setToast(nextApproved ? "已开放该帖对外预览" : "已关闭对外预览（当前仅群内可见）");
   }
 
   async function toggleField(postId: string, field: "pinned" | "essence" | "locked", label: string) {
@@ -1033,14 +1036,14 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
             {activePost.previewApproved ? (
               <span className="inline-flex items-center gap-1 rounded-[6px] bg-[var(--e-success-soft)] px-2 py-0.5 text-[var(--e-success)]">
                 <CheckCircle2 className="h-3 w-3" />
-                已过审
+                {t.forum.approvedBadge}
               </span>
-            ) : activePost.previewable ? (
-              <span className="inline-flex items-center gap-1 rounded-[6px] bg-[rgba(217,119,6,0.12)] px-2 py-0.5 text-[#b45309]">
-                <Clock className="h-3 w-3" />
-                待审核
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-[6px] bg-[var(--e-surface-soft)] px-2 py-0.5 text-[var(--e-text-3)]">
+                <Lock className="h-3 w-3" />
+                {t.forum.pendingBadge}
               </span>
-            ) : null}
+            )}
             {activePost.locked && (
               <span className="rounded-[6px] bg-[var(--e-surface-soft)] px-2 py-0.5 text-[var(--e-text-3)]">
                 已锁评
@@ -1407,14 +1410,14 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
                       {post.previewApproved ? (
                         <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[var(--e-success-soft)] px-1.5 py-0.5 text-[var(--e-success)]">
                           <CheckCircle2 className="h-2.5 w-2.5" />
-                          已过审
+                          {t.forum.approvedBadge}
                         </span>
-                      ) : post.previewable ? (
-                        <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[rgba(217,119,6,0.12)] px-1.5 py-0.5 text-[#b45309]">
-                          <Clock className="h-2.5 w-2.5" />
-                          待审核
+                      ) : (
+                        <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[var(--e-surface-soft)] px-1.5 py-0.5 text-[var(--e-text-3)]">
+                          <Lock className="h-2.5 w-2.5" />
+                          {t.forum.pendingBadge}
                         </span>
-                      ) : null}
+                      )}
                       {post.locked && (
                         <span className="rounded-[6px] bg-[var(--e-surface-soft)] px-1.5 py-0.5 text-[var(--e-text-3)]">
                           锁评
@@ -1569,14 +1572,14 @@ export function ForumWorkspace({ onOpenManagePosts, onReportPost }: ForumWorkspa
           <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--e-border)] bg-[var(--e-surface-soft)] px-3.5 py-2.5">
             <div>
               <div className="text-[12.5px] font-medium text-[var(--e-text)]">
-                提交管理员审核（公开精选预览）
+                申请开放对外预览（非成员访客可见摘要）
               </div>
               <div className="text-[11px] text-[var(--e-text-3)]">
-                开启后将进入管理员待审核列表，通过后可对外展示摘要
+                发布后群内成员立即可见；管理员开放对外预览前仅群内可见
               </div>
             </div>
             <Switch
-              label="提交管理员审核"
+              label="申请开放对外预览"
               checked={draftPreviewable}
               onChange={setDraftPreviewable}
             />

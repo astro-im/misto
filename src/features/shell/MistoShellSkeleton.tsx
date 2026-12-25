@@ -1,6 +1,7 @@
 "use client";
 /** 刷新与首屏同步骨架图：完整还原顶部导航、左侧频道栏、中间主工作区与右侧成员栏布局，避免白屏闪烁。 */
 import { AmbientBackdrop } from "@/shared/ui/AmbientBackdrop";
+import { MistoLogo } from "@/shared/ui/MistoLogo";
 
 export function MistoShellSkeleton() {
   return (
@@ -14,7 +15,7 @@ export function MistoShellSkeleton() {
       {/* 顶部极简导航骨架 */}
       <header className="relative z-20 flex h-16 shrink-0 items-center justify-between gap-3 border-b border-[var(--e-border)] bg-[var(--e-header-glass)] px-4 shadow-[0_1px_2px_rgba(16,22,48,0.03)] backdrop-blur-2xl sm:px-6 md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
         <div className="flex items-center gap-2.5">
-          <span className="misto-orb h-7 w-7 shrink-0 rounded-full opacity-85" />
+          <MistoLogo className="h-7 w-7 shrink-0 opacity-85" />
           <div className="hidden h-4 w-14 animate-pulse rounded-md bg-[var(--e-subtle)] sm:block" />
           <span className="hidden opacity-20 sm:inline">/</span>
           <div className="h-8 w-36 animate-pulse rounded-full bg-[var(--e-subtle)]" />

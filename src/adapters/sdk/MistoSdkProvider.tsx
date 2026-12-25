@@ -14,6 +14,7 @@ import type { ConnectionKickEvent, IMClient } from "@astro/sdk/browser";
 import type { AuthClient } from "@astro/sdk/browser/auth";
 import { describeKickReason } from "./deviceSessions";
 import {
+  ensureSmartLoginPromotesConnection,
   isSdkConfigured,
   readPersistedUserId,
   readSdkConfig,
@@ -196,10 +197,14 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
     void (async () => {
       const savedUserId = readPersistedUserId();
       if (savedUserId) {
+        let restoringClient: IMClient | null = null;
         try {
           const { createClient } = await import("@astro/sdk/browser");
           if (cancelled) return;
-          const im = createClient(config, { logLevel: "warn" });
+          const im = ensureSmartLoginPromotesConnection(
+            createClient(config, { logLevel: "warn" }),
+          );
+          restoringClient = im;
           im.on("error", () => {});
           await im.connect();
           await im.user.smartLogin();
@@ -207,11 +212,13 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
             im.dispose();
             return;
           }
+          restoringClient = null;
           bindImClient(im, savedUserId);
           setRestoring(false);
           setAuthConfigLoading(false);
           return;
         } catch {
+          restoringClient?.dispose();
           if (cancelled) return;
           /* 恢复失败后退回匿名配置拉取并进入登录页 */
         }
@@ -288,9 +295,11 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
       const { createClient } = await import("@astro/sdk/browser");
       const handoff = auth.detachForHandoff();
       authClientRef.current = null;
-      const im = createClient(
-        { ...config, serverUrl: handoff.serverUrl },
-        { handoff, logLevel: "warn" },
+      const im = ensureSmartLoginPromotesConnection(
+        createClient(
+          { ...config, serverUrl: handoff.serverUrl },
+          { handoff, logLevel: "warn" },
+        ),
       );
       bindImClient(im, handoff.session.user.userId);
     },

@@ -1,5 +1,5 @@
 "use client";
-/** Misto · 奇点俱乐部核心领域状态（全量由 @astro/sdk 实时同步驱动，无内置测试假数据）。 */
+/** Misto · 奇点核心领域状态（全量由 @astro/sdk 实时同步驱动，无内置测试假数据）。 */
 import { atom } from "jotai";
 import {
   DEFAULT_ROLES,
@@ -87,9 +87,9 @@ export interface ForumPost {
   pinned: boolean;
   essence: boolean;
   locked: boolean;
-  /** 作者是否申请对外预览/审核展示 */
+  /** 作者是否允许申请对外预览展示 */
   previewable?: boolean;
-  /** 管理员是否已审核通过 */
+  /** 管理员是否已开放对外预览（false 时未开放对外预览 / 仅群内可见） */
   previewApproved?: boolean;
   likes: number;
   commentCount?: number;
@@ -259,4 +259,10 @@ export const systemNotificationsAtom = atom<SystemNotifItem[]>([]);
 export const systemNotifUnreadAtom = atom<number>(0);
 export const coldStartModeAtom = atom<boolean>(false);
 export const sdkSyncingAtom = atom<boolean>(false);
+/** 记录从 URL ?cosmos=<id> 捕获的待直达社群，避免恢复登录态与清理 URL 查询参数之间竞态丢失。 */
+export const pendingDeepLinkCosmosAtom = atom<string>("");
+/** 记录已完成首次社群列表同步尝试的 userId（无论成功或首次超时），用于平滑释放首屏骨架图。 */
+export const cosmosInitialAttemptUserAtom = atom<string>("");
+/** 记录已完成社群列表拉取并恢复上次浏览位置的 userId，仅在此之后才将后续导航写入 localStorage。 */
+export const cosmosViewHydratedUserAtom = atom<string>("");
 export const toastAtom = atom<string>("");

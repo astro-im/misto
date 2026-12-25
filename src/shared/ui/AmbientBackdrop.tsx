@@ -1,6 +1,6 @@
 "use client";
 /**
- * Misto · 奇点俱乐部全域「晨雾星轨（Ethereal Orbit）」环境背景层。
+ * Misto · 奇点全域「晨雾星轨（Ethereal Orbit）」环境背景层。
  * 统一承载：冷雾/深空全域弥散星云底纹 + 渐隐建筑微点阵 + 极细奇点同心星轨几何弧线 + 慢呼吸柔光团 + 胶片微噪点。
  * 内部完全 pointer-events-none 且 overflow-hidden，零布局侵入、不会撑大任何滚动容器。
  */
@@ -83,7 +83,7 @@ export function AmbientBackdrop({
           strokeDasharray="2 8"
         />
 
-        {/* 轨道交汇处的微星芒与刻度十字（呼应「奇点俱乐部」主题） */}
+        {/* 轨道交汇处的微星芒与刻度十字（呼应「奇点」主题） */}
         <g stroke="var(--e-orbit-accent)" strokeWidth="1.15" strokeLinecap="round">
           {/* 右上近轨星点 (1060, 140) */}
           <path d="M1054 140 H1066 M1060 134 V146" />

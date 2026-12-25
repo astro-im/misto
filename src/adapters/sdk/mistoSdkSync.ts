@@ -11,6 +11,13 @@ import {
   localeAtom,
   notifPrefsAtom,
 } from "@/shared/state/appAtoms";
+import { featureFlags } from "@/shared/config/features";
+import {
+  clearLastShellView,
+  readLastShellView,
+  resolveInitialShellView,
+  writeLastShellView,
+} from "@/shared/lib/lastViewStorage";
 import { formatMessagePreview } from "@/shared/lib/formatMessagePreview";
 import { extractReplyFromPayload } from "@/shared/lib/messageReply";
 import { playMistoSound } from "@/shared/lib/sound";
@@ -46,13 +53,16 @@ import {
   channelMessagesOwnerIdAtom,
   channelsAtom,
   coldStartModeAtom,
+  cosmosInitialAttemptUserAtom,
   cosmosListAtom,
   cosmosMembersAtom,
+  cosmosViewHydratedUserAtom,
   dmPeersAtom,
   forumPostsAtom,
   friendRequestsAtom,
   incomingAlertsAtom,
   joinRequestsAtom,
+  pendingDeepLinkCosmosAtom,
   personaAtom,
   profileInfoAtom,
   rolesAtom,
@@ -73,6 +83,15 @@ import {
 } from "@/features/cosmos/model/mistoStore";
 
 const CHANNEL_UNREAD_STORAGE_PREFIX = "misto.channel_unread.v1.";
+
+function readCosmosQueryFromLocation(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return new URLSearchParams(window.location.search).get("cosmos")?.trim() || "";
+  } catch {
+    return "";
+  }
+}
 
 function readChannelUnreadMap(userId: string): Record<string, number> {
   if (typeof window === "undefined" || !userId) return {};
@@ -390,14 +409,48 @@ function mapRoleCode(code?: string): PersonaRole {
   return "member";
 }
 
+async function withTransientRetry<T>(
+  task: () => Promise<T>,
+  retries = 1,
+  delayMs = 700,
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await task();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export async function syncCosmosList(client: IMClient): Promise<CosmosItem[]> {
   const [joinedRes, discoverRes] = await Promise.allSettled([
-    client.cmty.listJoined({ page: 1, pageSize: 50 }),
-    client.cmty.discover({ page: 1, pageSize: 50 }),
+    withTransientRetry(
+      () => client.cmty.listJoined({ page: 1, pageSize: 50 }, { timeoutMs: 6_000 }),
+      1,
+      600,
+    ),
+    withTransientRetry(
+      () => client.cmty.discover({ page: 1, pageSize: 50 }, { timeoutMs: 6_000 }),
+      1,
+      600,
+    ),
   ]);
 
+  // 严禁把 listJoined 超时/断网失败静默吞成“0 个已加入社群”，否则会把老用户误判推入冷启动欢迎页
+  if (joinedRes.status === "rejected") {
+    throw joinedRes.reason instanceof Error
+      ? joinedRes.reason
+      : new Error("拉取已加入社群列表失败");
+  }
+
   const joinedMap = new Map<string, CosmosItem>();
-  const joinedList = joinedRes.status === "fulfilled" ? joinedRes.value.communities ?? [] : [];
+  const joinedList = joinedRes.value.communities ?? [];
   joinedList.forEach((c, idx) => {
     joinedMap.set(c.communityId, mapCommunityToCosmos(c, true, idx));
   });
@@ -883,7 +936,10 @@ export function useMistoSdkSync() {
   const [activeChannelId, setActiveChannelId] = useAtom(activeChannelIdAtom);
   const [cosmosList, setCosmosList] = useAtom(cosmosListAtom);
   const [channels, setChannels] = useAtom(channelsAtom);
-  const setColdStart = useSetAtom(coldStartModeAtom);
+  const [coldStart, setColdStart] = useAtom(coldStartModeAtom);
+  const [pendingDeepLinkCosmos, setPendingDeepLinkCosmos] = useAtom(pendingDeepLinkCosmosAtom);
+  const setCosmosInitialAttemptUser = useSetAtom(cosmosInitialAttemptUserAtom);
+  const [cosmosViewHydratedUser, setCosmosViewHydratedUser] = useAtom(cosmosViewHydratedUserAtom);
   const setPersona = useSetAtom(personaAtom);
   const setRoles = useSetAtom(rolesAtom);
   const setGroups = useSetAtom(channelGroupsAtom);
@@ -918,10 +974,13 @@ export function useMistoSdkSync() {
   activeChannelIdRef.current = activeChannelId;
   const spaceTabRef = useRef(spaceTab);
   spaceTabRef.current = spaceTab;
+  const pendingDeepLinkCosmosRef = useRef(pendingDeepLinkCosmos);
+  pendingDeepLinkCosmosRef.current = pendingDeepLinkCosmos;
   const notifRef = useRef(notif);
   notifRef.current = notif;
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
+  const cosmosSyncedRef = useRef(false);
   const dmPeersRef = useRef(dmPeers);
   dmPeersRef.current = dmPeers;
   const activeCallRef = useRef(activeCall);
@@ -949,31 +1008,94 @@ export function useMistoSdkSync() {
       setIncomingAlerts([]);
       setSystemNotifs([]);
       setSystemNotifUnread(0);
+      setCosmosInitialAttemptUser("");
+      setCosmosViewHydratedUser("");
+      cosmosSyncedRef.current = false;
       channelMsgCache.clear();
       return;
     }
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    cosmosSyncedRef.current = false;
     setSyncing(true);
-    setProfile({ name: user.nickname || user.userId, bio: "奇点俱乐部成员" });
+    setProfile({ name: user.nickname || user.userId, bio: "奇点成员" });
 
-    void (async () => {
-      try {
-        const [cosmos, social] = await Promise.all([
-          syncCosmosList(client),
-          syncDmAndContacts(client),
-        ]);
+    const initialDeepLink = pendingDeepLinkCosmosRef.current || readCosmosQueryFromLocation();
+    const initialPersisted = readLastShellView(user.userId);
+    if (!initialDeepLink) {
+      // 首屏网络异常需要降级释放骨架图时，先行对齐上次停留的主页/社群壳态（无记录默认主页；此时尚未开启回写，不会污染存储）
+      setHubOpen(initialPersisted ? initialPersisted.hubOpen : true);
+    }
+
+    const applyCosmosResult = (cosmos: CosmosItem[]) => {
+      cosmosSyncedRef.current = true;
+      const deepLinkKey = pendingDeepLinkCosmosRef.current || readCosmosQueryFromLocation();
+      const persisted = readLastShellView(user.userId);
+      const resolved = resolveInitialShellView({
+        cosmos,
+        persisted,
+        deepLinkCosmosKey: deepLinkKey,
+        enablePublicVoice: featureFlags.enablePublicVoice,
+      });
+      setCosmosList(cosmos);
+      setColdStart(resolved.coldStart);
+      setHubOpen(resolved.hubOpen);
+      setActiveCosmosKey(resolved.cosmosKey);
+      setSpaceTab(resolved.spaceTab);
+      setActiveChannelId(resolved.channelId);
+      if (deepLinkKey) {
+        setPendingDeepLinkCosmos("");
+      }
+      setCosmosViewHydratedUser(user.userId);
+      setCosmosInitialAttemptUser(user.userId);
+    };
+
+    const scheduleCosmosRecovery = (attempt: number) => {
+      if (cancelled || attempt > 2) return;
+      const waitMs = attempt === 1 ? 1800 : 4200;
+      retryTimer = setTimeout(() => {
         if (cancelled) return;
+        void syncCosmosList(client)
+          .then((cosmos) => {
+            if (cancelled) return;
+            applyCosmosResult(cosmos);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            if (attempt >= 2) {
+              setToast(
+                err instanceof Error
+                  ? `社群列表同步失败：${err.message}`
+                  : "社群列表同步超时，请刷新重试",
+              );
+            } else {
+              scheduleCosmosRecovery(attempt + 1);
+            }
+          });
+      }, waitMs);
+    };
 
-        setCosmosList(cosmos);
-        const firstJoined = cosmos.find((c) => c.joined);
-        if (firstJoined) {
-          setActiveCosmosKey(firstJoined.key);
-          setColdStart(false);
-        } else {
-          setActiveCosmosKey("");
-          setColdStart(true);
+    // 社群列表与私聊/联系人并发同步，但一旦社群列表结果落地立即释放壳体骨架图，不被慢速会话同步阻塞首屏
+    void syncCosmosList(client)
+      .then((cosmos) => {
+        if (cancelled) return;
+        applyCosmosResult(cosmos);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setToast("网络较慢，正在重试同步社群列表…");
+        scheduleCosmosRecovery(1);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setSyncing(false);
+          setCosmosInitialAttemptUser(user.userId);
         }
+      });
 
+    void syncDmAndContacts(client)
+      .then((social) => {
+        if (cancelled) return;
         setDmPeers(social.peers);
         setFriendRequests(social.friendRequests);
         setBlockedUsers(social.blockedUsers);
@@ -1002,36 +1124,63 @@ export function useMistoSdkSync() {
               /* 批量在线校准失败时保留联系人列表初始状态 */
             });
         }
-      } catch (err) {
-        if (!cancelled) {
-          setToast(err instanceof Error ? `数据同步失败：${err.message}` : "后端数据同步失败");
-        }
-      } finally {
-        if (!cancelled) setSyncing(false);
-      }
-    })();
+      })
+      .catch(() => {
+        /* 联系人与单聊会话后台同步失败不阻塞社群主界面 */
+      });
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) clearTimeout(retryTimer);
     };
   }, [
     client,
     user,
+    setActiveChannelId,
     setActiveCosmosKey,
     setBlockedUsers,
     setColdStart,
+    setCosmosInitialAttemptUser,
     setCosmosList,
+    setCosmosViewHydratedUser,
     setDmPeers,
     setFriendRequests,
+    setHubOpen,
+    setPendingDeepLinkCosmos,
     setProfile,
+    setSpaceTab,
     setSyncing,
     setToast,
+  ]);
+
+  // 社群列表水合完成后，实时持久化用户当前停留位置（主页 / 社群 / 页签 / 频道），刷新后精准还原
+  useEffect(() => {
+    if (!user?.userId || cosmosViewHydratedUser !== user.userId) return;
+    if (coldStart) {
+      clearLastShellView(user.userId);
+      return;
+    }
+    writeLastShellView(user.userId, {
+      hubOpen,
+      cosmosKey: activeCosmosKey,
+      spaceTab,
+      channelId: activeChannelId,
+    });
+  }, [
+    user?.userId,
+    cosmosViewHydratedUser,
+    coldStart,
+    hubOpen,
+    activeCosmosKey,
+    spaceTab,
+    activeChannelId,
   ]);
 
   // 2. 切换社群时立即清空上一社群频道消息缓存，再同步新社群分组、频道、私有授权、成员、角色、入群申请与干货帖
   useEffect(() => {
     if (!client || !user || !activeCosmosKey) return;
     let cancelled = false;
+    let presenceRecalibrateTimer: ReturnType<typeof setTimeout> | null = null;
     setChannelMessages([]);
     setChannelMessagesOwnerId("");
     setChannelHasMore(false);
@@ -1394,6 +1543,36 @@ export function useMistoSdkSync() {
         } else {
           setForumPosts([]);
         }
+        // 刚完成 smartLogin 上线瞬间，服务端 CmtyOnlineRoster 异步写 Redis 且带 5s L1 countCache，
+        // 首次 onlineCount 可能读到落库前的 0；此处仅在首读为 0 时做一次 5.3s 单次延迟边界复核（零轮询）。
+        const meOnlineInSnapshot =
+          membersRes.status === "fulfilled" &&
+          (membersRes.value.members ?? []).some((m) => m.userId === user.userId && m.isOnline);
+        if ((realOnline === undefined || realOnline === 0) && !meOnlineInSnapshot) {
+          const targetKey = activeCosmosKey;
+          presenceRecalibrateTimer = setTimeout(() => {
+            if (cancelled) return;
+            void syncCommunityMembersAndOnline(client, targetKey)
+              .then((snap) => {
+                if (cancelled) return;
+                if (snap.members) setMembers(snap.members);
+                if (snap.onlineCount !== undefined || snap.total !== undefined) {
+                  setCosmosList((prev) =>
+                    prev.map((c) =>
+                      c.key === targetKey
+                        ? {
+                            ...c,
+                            ...(snap.onlineCount !== undefined ? { online: snap.onlineCount } : {}),
+                            ...(snap.total !== undefined ? { members: snap.total } : {}),
+                          }
+                        : c,
+                    ),
+                  );
+                }
+              })
+              .catch(() => {});
+          }, 5300);
+        }
       } catch {
         /* 单个宇宙子接口失败时不阻断页面 */
       }
@@ -1401,6 +1580,7 @@ export function useMistoSdkSync() {
 
     return () => {
       cancelled = true;
+      if (presenceRecalibrateTimer !== null) clearTimeout(presenceRecalibrateTimer);
     };
   }, [
     client,
@@ -2162,6 +2342,33 @@ export function useMistoSdkSync() {
     const offConnWatch = client.connection.watch((snapshot) => {
       const isOnline = snapshot.availability === "online";
       if (isOnline && !wasOnline) {
+        if (!cosmosSyncedRef.current) {
+          void syncCosmosList(client)
+            .then((cosmos) => {
+              if (disposed) return;
+              cosmosSyncedRef.current = true;
+              const deepLinkKey =
+                pendingDeepLinkCosmosRef.current || readCosmosQueryFromLocation();
+              const persisted = readLastShellView(user.userId);
+              const resolved = resolveInitialShellView({
+                cosmos,
+                persisted,
+                deepLinkCosmosKey: deepLinkKey,
+                enablePublicVoice: featureFlags.enablePublicVoice,
+              });
+              setCosmosList(cosmos);
+              setColdStart(resolved.coldStart);
+              setHubOpen(resolved.hubOpen);
+              setActiveCosmosKey(resolved.cosmosKey);
+              setSpaceTab(resolved.spaceTab);
+              setActiveChannelId(resolved.channelId);
+              if (deepLinkKey) {
+                setPendingDeepLinkCosmos("");
+              }
+              setCosmosViewHydratedUser(user.userId);
+            })
+            .catch(() => {});
+        }
         if (activeChannelIdRef.current) {
           void pullActiveChannel(true);
         }
@@ -2665,6 +2872,7 @@ export function useMistoSdkSync() {
     setChannels,
     setColdStart,
     setCosmosList,
+    setCosmosViewHydratedUser,
     setDmPeers,
     setDrawer,
     setForumPosts,
@@ -2672,6 +2880,7 @@ export function useMistoSdkSync() {
     setHubOpen,
     setIncomingAlerts,
     setMembers,
+    setPendingDeepLinkCosmos,
     setProfile,
     setSpaceTab,
     setSystemNotifs,

@@ -1342,7 +1342,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
         await client.contact.addContact({
           targetValue: target,
           channel: 0 as never,
-          message: `来自奇点俱乐部的 ${profile.name} 请求添加你为好友`,
+          message: `来自奇点的 ${profile.name} 请求添加你为好友`,
         });
       } catch (err) {
         setToast(err instanceof Error ? `发送申请失败：${err.message}` : "发送好友申请失败");
@@ -2745,7 +2745,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--e-ink)]">
                       <Download className="h-3.5 w-3.5 text-[var(--e-accent)]" />
-                      <span>安装「奇点俱乐部」到桌面</span>
+                      <span>安装「奇点」到桌面</span>
                     </div>
                     <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--e-muted)]">
                       {pwaPrompt
@@ -3391,7 +3391,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
         open={legalOpen}
         onClose={() => setLegalOpen(false)}
         title="用户协议与隐私政策"
-        subtitle="Misto · 奇点俱乐部合规声明"
+        subtitle="Misto · 奇点合规声明"
         size="md"
         footer={
           <Button variant="primary" onClick={() => setLegalOpen(false)}>
@@ -3400,7 +3400,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
         }
       >
         <div className="space-y-2.5 text-[12.5px] leading-relaxed text-[var(--e-ink2)]">
-          <p>1. 奇点俱乐部仅在提供即时通讯与社区互动所必需的最小范围内收集账号与设备信息。</p>
+          <p>1. 奇点仅在提供即时通讯与社区互动所必需的最小范围内收集账号与设备信息。</p>
           <p>2. 平台严格禁止涉诈引流、色情低俗、人身攻击及违法违规内容，支持一键举报与拉黑，并在 24 小时内核实处置。</p>
           <p>3. 你可随时在设置中导出数据、管理黑名单或申请永久注销账号。</p>
         </div>

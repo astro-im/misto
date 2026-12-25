@@ -1,5 +1,5 @@
 "use client";
-/** Misto · 奇点俱乐部纯顶部极简主壳体，串联全部宇宙工作区与右侧抽屉。 */
+/** Misto · 奇点纯顶部极简主壳体，串联全部宇宙工作区与右侧抽屉。 */
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
@@ -28,6 +28,7 @@ import { featureFlags } from "@/shared/config/features";
 import { BACK_PRIORITY, useBackGuard, useBackLayer } from "@/shared/lib/backNavigation";
 import { AmbientBackdrop } from "@/shared/ui/AmbientBackdrop";
 import { Button } from "@/shared/ui/Button";
+import { MistoLogo } from "@/shared/ui/MistoLogo";
 import { MistoAvatar } from "@/shared/ui/MistoAvatar";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
 import { bridgeSubmitReport } from "@/adapters/sdk/mistoBridge";
@@ -40,14 +41,15 @@ import {
   blockedUsersAtom,
   channelsAtom,
   coldStartModeAtom,
+  cosmosInitialAttemptUserAtom,
   cosmosListAtom,
   dmPeersAtom,
   friendRequestsAtom,
   joinRequestsAtom,
+  pendingDeepLinkCosmosAtom,
   personaAtom,
   profileInfoAtom,
   rolesAtom,
-  sdkSyncingAtom,
   systemNotifUnreadAtom,
   toastAtom,
 } from "@/features/cosmos/model/mistoStore";
@@ -95,7 +97,8 @@ function MistoShellInner() {
   const roles = useAtomValue(rolesAtom);
   const channels = useAtomValue(channelsAtom);
   const cosmosList = useAtomValue(cosmosListAtom);
-  const sdkSyncing = useAtomValue(sdkSyncingAtom);
+  const cosmosInitialAttemptUser = useAtomValue(cosmosInitialAttemptUserAtom);
+  const setPendingDeepLinkCosmos = useSetAtom(pendingDeepLinkCosmosAtom);
   const [coldStart, setColdStart] = useAtom(coldStartModeAtom);
   const [activeCosmosKey, setActiveCosmosKey] = useAtom(activeCosmosKeyAtom);
   const [activeChannelId, setActiveChannelId] = useAtom(activeChannelIdAtom);
@@ -108,6 +111,7 @@ function MistoShellInner() {
   const [toast, setToast] = useAtom(toastAtom);
 
   const [hubOpen, setHubOpen] = useAtom(hubOpenAtom);
+  const [hubOpenedFromCosmos, setHubOpenedFromCosmos] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
   const [manageTab, setManageTab] = useState<ManageTab>("general");
@@ -133,9 +137,11 @@ function MistoShellInner() {
     const targetCosmos = params.get("cosmos")?.trim() || "";
     if (targetCosmos) {
       deepLinkCosmosRef.current = targetCosmos;
+      setPendingDeepLinkCosmos(targetCosmos);
       setActiveCosmosKey(targetCosmos);
       setColdStart(false);
       setHubOpen(false);
+      setHubOpenedFromCosmos(false);
       // 与「社群大厅进入」「切换器进入」保持一致：直达社群时重置页签与当前频道，
       // 否则从语音房/论坛页跳到邀请页再回来，会带着旧页签落进新社群的语音房。
       setSpaceTab("channel");
@@ -146,16 +152,32 @@ function MistoShellInner() {
         : window.location.pathname;
       window.history.replaceState({}, "", nextUrl);
     }
-  }, [setActiveChannelId, setActiveCosmosKey, setColdStart, setSpaceTab]);
+  }, [
+    setActiveChannelId,
+    setActiveCosmosKey,
+    setColdStart,
+    setHubOpen,
+    setPendingDeepLinkCosmos,
+    setSpaceTab,
+  ]);
 
   useEffect(() => {
     const pending = deepLinkCosmosRef.current;
     if (!pending || cosmosList.length === 0) return;
     if (cosmosList.some((c) => c.key === pending)) {
       setActiveCosmosKey(pending);
+      setColdStart(false);
+      setHubOpen(false);
+      setHubOpenedFromCosmos(false);
       deepLinkCosmosRef.current = "";
     }
-  }, [cosmosList, setActiveCosmosKey]);
+  }, [cosmosList, setActiveCosmosKey, setColdStart, setHubOpen]);
+
+  useEffect(() => {
+    if (!hubOpen) {
+      setHubOpenedFromCosmos(false);
+    }
+  }, [hubOpen]);
 
   useEffect(() => {
     if (!restoring && !user) {
@@ -176,10 +198,21 @@ function MistoShellInner() {
     !restoring && Boolean(user),
   );
   useBackLayer(drawer !== null, () => setDrawer(null), BACK_PRIORITY.drawer);
-  useBackLayer(hubOpen, () => setHubOpen(false), BACK_PRIORITY.hub);
+  useBackLayer(
+    hubOpen && hubOpenedFromCosmos && Boolean(activeCosmosKey),
+    () => setHubOpen(false),
+    BACK_PRIORITY.hub,
+  );
+
+  const currentCosmos =
+    cosmosList.find((c) => c.key === activeCosmosKey) ?? cosmosList.find((c) => c.joined) ?? null;
+
+  const isCurrentOwner =
+    persona === "owner" ||
+    Boolean(currentCosmos?.ownerId && user?.userId && currentCosmos.ownerId === user.userId);
 
   const canManageAny =
-    persona === "owner" ||
+    isCurrentOwner ||
     hasPermission(persona, "manage_channels", roles) ||
     hasPermission(persona, "manage_posts", roles) ||
     hasPermission(persona, "manage_roles", roles) ||
@@ -263,11 +296,11 @@ function MistoShellInner() {
     }
   }
 
-  const currentCosmos =
-    cosmosList.find((c) => c.key === activeCosmosKey) ?? cosmosList.find((c) => c.joined) ?? null;
-
   // 刷新恢复登录态或首次同步社群列表时展示完整壳体骨架图，消除闪烁与白屏
-  if (restoring || (Boolean(user) && sdkSyncing && cosmosList.length === 0)) {
+  if (
+    restoring ||
+    (Boolean(user) && cosmosInitialAttemptUser !== user?.userId && cosmosList.length === 0)
+  ) {
     return <MistoShellSkeleton />;
   }
 
@@ -286,11 +319,20 @@ function MistoShellInner() {
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
-            onClick={() => setHubOpen((v) => !v)}
+            onClick={() => {
+              if (coldStart) return;
+              if (hubOpen) {
+                if (!activeCosmosKey) return;
+                setHubOpen(false);
+              } else {
+                setHubOpenedFromCosmos(true);
+                setHubOpen(true);
+              }
+            }}
             title={t.nav.cosmosListTitle}
             className="flex shrink-0 cursor-pointer items-center gap-2 rounded-[10px] px-1 py-1 transition hover:bg-[var(--e-hover)] sm:px-1.5"
           >
-            <span className="misto-orb h-7 w-7 shrink-0 rounded-full" />
+            <MistoLogo className="h-7 w-7 shrink-0" />
             <span className="hidden shrink-0 text-[15px] font-semibold tracking-tight sm:inline">
               {t.brand}
             </span>

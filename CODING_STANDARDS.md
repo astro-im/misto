@@ -8,7 +8,7 @@
 
 - **框架**：Next.js（App Router）+ React 19 + TypeScript（`strict: true`）+ Tailwind CSS。
 - **包管理**：统一使用 `pnpm`，严禁混用 `npm` / `yarn` 或提交个人本地 `link:` 依赖。
-- **底层 IM 能力**：统一复用 `@astro/sdk`；`misto` 为独立终端产品，不直接耦合 `../im-web` 的页面组件。
+- **底层 IM 能力**：统一复用 `@astro/sdk`；`misto` 为独立终端产品仓库，不耦合其他 Astro 终端工程的页面组件。
 
 ---
 

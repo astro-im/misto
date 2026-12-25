@@ -27,7 +27,7 @@ export function MistoAvatar({
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center justify-center overflow-hidden font-semibold text-white select-none",
+        "flex shrink-0 items-center justify-center overflow-hidden font-semibold text-white select-none",
         className,
       )}
       style={showImage ? undefined : { background: bg || "var(--e-accent)" }}
@@ -37,7 +37,7 @@ export function MistoAvatar({
           src={src}
           alt={alt || fallback}
           onError={() => setFailed(true)}
-          className="h-full w-full object-cover"
+          className="block h-full w-full object-cover object-center"
         />
       ) : (
         fallback

@@ -1,5 +1,5 @@
 "use client";
-/** Misto · 奇点俱乐部社群邀请落地页（/invite/?code=XXX）：支持骨架加载、未登录引导登录/注册后回跳、已登录校验并一键加入社群。 */
+/** Misto · 奇点社群邀请落地页（/invite/?code=XXX）：支持骨架加载、未登录引导登录/注册后回跳、已登录校验并一键加入社群。 */
 import { Suspense, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -17,10 +17,11 @@ import type { Community, InviteValidateResult } from "@astro/sdk/browser";
 import { AmbientBackdrop } from "@/shared/ui/AmbientBackdrop";
 import { Button } from "@/shared/ui/Button";
 import { MistoAvatar } from "@/shared/ui/MistoAvatar";
+import { MistoLogo } from "@/shared/ui/MistoLogo";
 import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
 
-const APP_FULL_NAME = process.env.NEXT_PUBLIC_APP_FULL_NAME || "奇点俱乐部";
-const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME || "奇点俱乐部";
+const APP_FULL_NAME = process.env.NEXT_PUBLIC_APP_FULL_NAME || "奇点";
+const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME || "奇点";
 
 const ACCESS_RULE_LABEL: Record<string, string> = {
   open: "开放加入",
@@ -185,7 +186,7 @@ function InvitePageContent() {
   }`;
 
   const communityName =
-    community?.communityName || validation?.sourceName || "奇点俱乐部社群";
+    community?.communityName || validation?.sourceName || "奇点社群";
   const inviterName =
     validation?.inviterNickname || validation?.inviterUsername || "社群成员";
 
@@ -197,7 +198,7 @@ function InvitePageContent() {
         {/* 顶部品牌条 */}
         <div className="mb-5 flex items-center justify-between">
           <Link href="/" className="flex items-center gap-2">
-            <span className="misto-orb h-7 w-7 rounded-full" />
+            <MistoLogo className="h-7 w-7 shrink-0" />
             <span className="text-[14.5px] font-semibold tracking-tight text-[var(--e-ink)]">
               {APP_NAME}
             </span>
@@ -322,7 +323,7 @@ function InvitePageContent() {
             </div>
             <Link href="/" className="inline-block">
               <Button variant="primary" size="md">
-                返回奇点俱乐部
+                返回奇点
               </Button>
             </Link>
           </div>

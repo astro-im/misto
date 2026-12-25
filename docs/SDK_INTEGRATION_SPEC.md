@@ -19,6 +19,15 @@
   - 严禁在 `NEXT_PUBLIC_*`、前端源码、测试夹具或日志中硬编码私钥、长期 Token 或管理端密钥。
   - **严禁混淆加密层级**：传输层跳段加密（TLS / ECDH 帧加密，由 SDK 自动协商）与聊天附件加密（`AES-256-GCM` 一图一密）**不等于**端到端加密（E2EE），文案与代码注释不得越界宣称。
 
+### 1.3 会话恢复正式连接提升、HTTPS 导航过滤与首屏解耦
+- **`USER/refreshToken` 临时连接陷阱与正式连接提升**：
+  - 服务端 `im-cnn` 在 `$sys/auth`（SCRAM）完成后仅处于 `SCRAM_AUTHENTICATED`（临时连接白名单，仅放行 `APP/*`、`USER/refreshToken`、`CONTACT/list`，会直接拦截丢弃 `CMTY/*`、`CONVERSATION/*`、`RTC/*`）。
+  - `@astro/sdk@1.1.5` 的 `smartLogin()` 在本地 `im_token` 过期而 `im_refresh_token` 有效时仅执行 `USER/refreshToken`（服务端 `flip()` 直回，不触发 `CnnCallbackActor` 提升连接）。所有 `createClient` 实例必须经 [imClient.ts](../src/adapters/sdk/imClient.ts) 的 `ensureSmartLoginPromotesConnection` 包装：一旦检测到本次 `smartLogin()` 未经过成功的 `authWithToken` / `login`，立即用新签发的 `token` 补发一次 `authWithToken(token)` 将连接提升至 `FULLY_AUTHENTICATED` 正式连接，同时保留 `currentRefreshToken` 内存态（同时覆盖冷启动与断线重连 `resumeSessionAfterReconnect`）。
+- **HTTPS 混合内容过滤与慢节点淘汰**：
+  - 在 `https:` 页面下必须通过 `filterNavUrlsForProtocol` 剔除非本机回环的 `http://`、`ws://` 导航源，杜绝浏览器 Mixed Content 拦截报错；并通过 `evictStaleNavWinnersIfNeeded` 清理 `localStorage` 中指向跨国慢域名或明文源的历史 `astro:nav-dial:*:winner:*` 胜出缓存，确保同源反代节点参与首轮竞速。
+- **首屏骨架与慢会话同步解耦**：
+  - 冷启动登录后，`sdkSyncingAtom`（控制 `<MistoShellSkeleton />`）仅等待 `syncCosmosList`（`CMTY/joined` + `CMTY/discover`）落地即立即释放，不得与 `syncDmAndContacts`（`CONVERSATION/sync` 长超时）捆绑在同一 `Promise.allSettled` 中阻塞主界面首屏。
+
 ---
 
 ## 2. 核心同步铁律：零定时轮询（Zero Polling）
@@ -90,7 +99,8 @@
 - **双闸门提示**：同社群非好友能否发起私信，同时取决于「社群级开关 + 对方本社群隐私 `allowPrivateChat` + 对方全局消息隐私」。成员名片通过 `client.cmty.checkPrivateChat(communityId, targetUid)` 预检并将内部原因归一化为用户可读文案（[memberPolicy.ts](../src/features/cosmos/memberPolicy.ts)）。
 - **拒绝码不重试**：发送私信遇到 `11033100`（detail `310`，对方不允许非好友私信）属于 SDK 不可重试业务拒绝，前端直接透传明确提示并引导发送好友申请，不做超时轮询兜底。
 
-### 5.3 会话滚动吸底与中文输入法（IME）防误发
+### 5.3 会话滚动吸底、禁用 `scrollIntoView` 与中文输入法（IME）防误发
+- **全仓禁用 `Element.scrollIntoView()`**：在嵌套 `h-dvh` 壳体中调用 `scrollIntoView()` 会连带滚动外层祖先容器，导致整屏顶栏被推出视口。引用跳转统一通过 [messageReply.ts](../src/shared/lib/messageReply.ts) 的 `scrollChildIntoContainerCenter` 计算目标相对消息列表容器的 `scrollTop`；频道切换与底部吸底结合 `ResizeObserver` 与用户主动上滚意图判断，仅操作消息滚动容器自身。
 - **未读跳转稳定吸底**：从通知/未读入口跳入单聊时，除首帧滚到底外，需在短时间窗口（如 `dmStickToBottomUntilRef`）及图片 `onLoad` 高度变化时持续锚定底部，避免因消息异步补齐或图片撑高停在倒数第几条。
 - **IME 合成态保护**：所有聊天与评论输入框监听 `onKeyDown` 回车发送时，必须判断 `e.nativeEvent.isComposing || e.keyCode === 229`，处于中文/日文输入法选词上屏阶段严禁触发发送。
 
@@ -116,14 +126,16 @@
 
 ## 7. 干货帖（Article）、音视频（RTC）、AI 与安全治理规范
 
-1. **干货帖（`client.cmch` 文章族）**：
+1. **干货帖（`client.cmch` 文章族）与对外预览可见性语义**：
    - 拉取频道帖子前先校验 `channel.articleEnabled === true`（未开通频道调 `listArticles` 会返回 `21051100`）；切换开关仅走 `cmch.setArticleChannel`。
-   - 所有更新与治理操作必须传入正整数乐观锁 `expectedVersion`（`>= 1`）与幂等 `requestId`；**撤销过审（`revokeArticlePreviewApproval`）、开启锁评（`setArticleModerationClosed({ closed: true })`）、管理员删帖（`moderateDeleteArticle`）与管理员删评（`moderateDeleteComment`）必须传入非空 `reason`**。
+   - **对外预览可见性文案边界**：帖子发布后**社群内成员立即可见**；`previewApproved`（`preview_approved`）仅控制是否开放给非社群成员对外预览。`previewApproved = false` 必须展示中性灰标 **「未开放对外预览 / 仅群内可见」**，`true` 展示 **「已开放对外预览」**，严禁标为橙色警告态「待审核 / 未审核」误导作者以为群内不可见。
+   - 所有更新与治理操作必须传入正整数乐观锁 `expectedVersion`（`>= 1`）与幂等 `requestId`；**关闭对外预览（`revokeArticlePreviewApproval`）、开启锁评（`setArticleModerationClosed({ closed: true })`）、管理员删帖（`moderateDeleteArticle`）与管理员删评（`moderateDeleteComment`）必须传入非空 `reason`**。
 2. **语音频道与 1v1 音视频通话（`client.rtc` / `client.cmch`）**：
    - **未进房大厅态**：进社群时批量查一次 `client.rtc.batchRoomSummary(voiceChannelIds)`，停留期间听 `client.cmty.on("voice:stateChanged", …)` 实时更新在麦人数与活跃头像。
    - **进房与多厂商适配**：按 `rtcSig` 返回的 `channelType` 动态路由至 TRTC / Agora / Zego 媒体适配器，不硬编码单一厂商；页面刷新后通过 `client.rtc.pending()` 恢复未结束通话；`NET_CALL` 消息必须由 `parseCallRecord` 专门格式化为通话状态/时长，避免落入 `[消息]` 兜底；通话铃声使用独立音效资产（`misto-call-*.wav`），不与普通消息提示音混用。
-3. **AI 能力（`client.ai`）**：
+3. **AI 能力（`client.ai`）与跨频道快照隔离**：
    - 统一对接 `chatReply`、`summarizeChannel`、`chatToPost`、`digestPost`、`polishPost`、`bootstrapUniverse` 及 `getPersona` / `getMyMemory` / `clearMyMemory`，受 `NEXT_PUBLIC_ENABLE_AI` 构建开关控制，关闭时优雅隐藏入口。
+   - **频道上下文防串台**：唤起「聊天转干货」或「AI 总结」时，必须在点击瞬间经 [aiChannelContext.ts](../src/features/ai/aiChannelContext.ts) 校验 `channelMessagesOwnerIdAtom === activeChannelId`（过滤图片、已撤回与发送失败消息）并冻结目标 `channelId`、`channelName` 与消息轮次快照传入请求，禁止在异步浮层中延迟读取实时全局消息原子。
 4. **举报、请求取消与设备安全**：
    - 举报提交等用户可中途关闭弹窗的慢操作，必须传入 `RequestOptions { signal: abortController.signal, timeoutMs }`，关闭弹窗即真正中断在途 RPC。
    - 账号安全区对接 `complaint.listMyComplaints`（我的举报记录）与登录设备会话管理。
@@ -136,8 +148,9 @@
    - 上线前 `@astro/sdk` 与 `@astro/proto` 固定版本号 `1.1.5`。从云效私服或本地联调包更新后，必须同步刷新 `pnpm-lock.yaml` 对应条目的 `integrity`（切勿顺带全量升级无关依赖锁版本），**开发期严禁执行 SDK/Proto 远端发版脚本**。
 2. **Next.js 构建目录隔离**：
    - 执行 `pnpm build`（静态导出 `out/`）前必须确保后台 `next dev` 已停止并清理 `.next out`，构建完重启 `next dev` 前同样先清理 `.next`，防止开发态与静态导出产物互相污染 manifest。
-3. **静态站点缓存策略（防旧页面裂图）**：
-   - Caddy / Nginx 托管 `out/` 时，`/_next/static/*` 可配置 `immutable` 长缓存，但 **`/index.html` 与默认回退路由必须配置 `Cache-Control: no-cache`**，同时部署时清理陈旧 chunks，防止浏览器驻留旧版 HTML/JS 导致开启通讯/附件加密后图片渲染走旧路径裂图。
+3. **静态站点缓存策略与 Service Worker 边界**：
+   - Caddy / Nginx 托管 `out/` 时，`/_next/static/*` 可配置 `immutable` 长缓存，但 **`/index.html` 与默认回退路由必须配置 `Cache-Control: no-cache`**，同时部署时原子替换目录清理陈旧 chunks，防止浏览器驻留旧版 HTML/JS 导致开启通讯/附件加密后图片渲染走旧路径裂图。
+   - `public/sw.js` 仅缓存预置固定静态资产（图标、音效、封面）与去签名 query 的多媒体文件（`oss.*` 及图片/音频扩展名）；**禁止**对同源 HTML 文档导航、`/_next/*` 脚本块或 `/api/nav/*` 反代接口调用 `event.respondWith(... || Response.error())`，避免刷新中断时触发浏览器 `FetchEvent resulted in a network error response`。
 4. **合并前必跑门禁**：
    ```bash
    corepack pnpm run i18n:check   # zh-CN / en / ja 三语键集合严格对齐

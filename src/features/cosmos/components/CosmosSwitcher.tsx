@@ -36,7 +36,7 @@ export function CosmosSwitcher({
   onEnterCosmos?: (key: string) => void;
   hideTrigger?: boolean;
 }) {
-  const { client } = useMistoSdk();
+  const { client, user } = useMistoSdk();
   const [cosmosList, setCosmosList] = useAtom(cosmosListAtom);
   const [activeKey, setActiveKey] = useAtom(activeCosmosKeyAtom);
   const [persona] = useAtom(personaAtom);
@@ -213,7 +213,9 @@ export function CosmosSwitcher({
               )}
             </div>
 
-            {persona !== "owner" && current && (
+            {persona !== "owner" &&
+              !(current?.ownerId && user?.userId && current.ownerId === user.userId) &&
+              current && (
               <div className="pt-1 border-t border-[var(--e-border)]">
                 <button
                   type="button"
@@ -353,6 +355,7 @@ export function CosmosSwitcher({
                 if (nextJoined) {
                   setActiveKey(nextJoined.key);
                 } else {
+                  setActiveKey("");
                   setColdStart(true);
                 }
                 notify("已退出当前社群");

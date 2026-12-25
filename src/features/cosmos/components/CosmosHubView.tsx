@@ -316,7 +316,7 @@ export function CosmosHubView({
             >
               <div className="relative">
                 <div
-                  className={`rounded-full p-[2.5px] transition duration-200 group-hover:scale-105 ${
+                  className={`flex items-center justify-center rounded-full p-[2.5px] transition duration-200 group-hover:scale-105 ${
                     peer.unread > 0
                       ? "bg-gradient-to-tr from-[#6366f1] via-[#a855f7] to-[#ec4899]"
                       : peer.online

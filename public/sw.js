@@ -1,18 +1,19 @@
-/* Misto · 奇点俱乐部 PWA & 多媒体缓存 Service Worker
- * - 静态图标与清单：Cache-First（misto-pwa-v2）
+/* Misto · 奇点 PWA & 多媒体缓存 Service Worker
+ * - 静态图标与清单：Cache-First（misto-pwa-v4）
  * - 多媒体资源（OSS 图片/头像/封面、站内 banners & sounds）：按去签名 query 后的 origin+pathname 做 Cache-First + 上限 200 条自动淘汰（misto-media-v1）
- * - HTML 页面与实时接口：一律网络优先，不拦截长连接
+ * - HTML 页面、Next.js chunk 与实时接口：一律走浏览器原生网络，不拦截 FetchEvent，避免页面刷新中断时产生 Response.error() 报错
  */
-const STATIC_CACHE = "misto-pwa-v2";
+const STATIC_CACHE = "misto-pwa-v4";
 const MEDIA_CACHE = "misto-media-v1";
 const MAX_MEDIA_ENTRIES = 200;
 
 const PRECACHE_URLS = [
-  "/manifest.webmanifest",
-  "/icon.svg",
-  "/icons/icon-192.png",
-  "/icons/icon-512.png",
-  "/icons/apple-touch-icon.png",
+  "/manifest.webmanifest?v=4",
+  "/favicon.ico?v=4",
+  "/icon.svg?v=4",
+  "/icons/icon-192.png?v=4",
+  "/icons/icon-512.png?v=4",
+  "/icons/apple-touch-icon.png?v=4",
   "/sounds/misto-dewdrop.wav",
   "/sounds/misto-starlight.wav",
   "/sounds/misto-marimba.wav",
@@ -28,6 +29,7 @@ function isStaticAsset(url) {
   return (
     url.origin === self.location.origin &&
     (url.pathname === "/manifest.webmanifest" ||
+      url.pathname === "/favicon.ico" ||
       url.pathname === "/icon.svg" ||
       url.pathname.startsWith("/icons/") ||
       url.pathname.startsWith("/sounds/") ||
@@ -117,12 +119,5 @@ self.addEventListener("fetch", (event) => {
       }),
     );
     return;
-  }
-
-  // 3. 本站页面与其余请求：网络优先，离线时回退缓存
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      fetch(req).catch(() => caches.match(req).then((cached) => cached || Response.error())),
-    );
   }
 });

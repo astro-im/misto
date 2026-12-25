@@ -4,7 +4,7 @@
 
 Misto 是 [AstroIM](https://github.com/astro-im) 的参考项目：一个面向兴趣社群的 Web 客户端，用公开 SDK [`astroim-sdk`](https://github.com/astro-im/astroim-sdk) 接上社群频道、私聊、长文和实时语音。
 
-> **中文官网**：[https://cn.astro-talk.org/](https://cn.astro-talk.org/) · **英文官网**：[https://astro-talk.org/](https://astro-talk.org/) · **在线体验**：[https://misto.astro.codepixel.top/](https://misto.astro.codepixel.top/)  
+> **中文官网**：[https://cn.astro-talk.org/](https://cn.astro-talk.org/) · **英文官网**：[https://astro-talk.org/](https://astro-talk.org/) · **在线体验**：[https://misto.codepixel.top/](https://misto.codepixel.top/)  
 > **SDK**：[astro-im/astroim-sdk](https://github.com/astro-im/astroim-sdk) · **架构课程**：[im-architecture-playbook](https://github.com/astro-im/im-architecture-playbook)
 
 ---
@@ -54,7 +54,7 @@ Misto 是 [AstroIM](https://github.com/astro-im) 的参考项目：一个面向�
 
 ## 在线体验与联系
 
-桌面和手机浏览器都可以打开：[https://misto.astro.codepixel.top/](https://misto.astro.codepixel.top/)
+桌面和手机浏览器都可以打开：[https://misto.codepixel.top/](https://misto.codepixel.top/)
 
 本地运行需要 AstroIM 的 AppID 与客户端密钥。扫码添加星轨IM 微信，备注 `Misto`。也可以发邮件到 `contact@astro-talk.org`，或在本仓库提 Issue。
 

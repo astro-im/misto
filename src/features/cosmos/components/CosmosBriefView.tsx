@@ -29,6 +29,7 @@ import {
   activeForumPostIdAtom,
   channelGroupsAtom,
   channelsAtom,
+  coldStartModeAtom,
   cosmosListAtom,
   cosmosMembersAtom,
   forumPostsAtom,
@@ -89,6 +90,7 @@ export function CosmosBriefView({
   const roles = useAtomValue(rolesAtom);
 
   const setTab = useSetAtom(activeSpaceTabAtom);
+  const setColdStart = useSetAtom(coldStartModeAtom);
   const setActiveChannelId = useSetAtom(activeChannelIdAtom);
   const setActiveForumChannelId = useSetAtom(activeForumChannelIdAtom);
   const setActiveForumPostId = useSetAtom(activeForumPostIdAtom);
@@ -120,6 +122,9 @@ export function CosmosBriefView({
       const nextJoined = cosmosList.find((c) => c.joined && c.key !== current.key);
       if (nextJoined) {
         setActiveKey(nextJoined.key);
+      } else {
+        setActiveKey("");
+        setColdStart(true);
       }
       setToast(`已退出「${current.name}」`);
     } catch (err) {

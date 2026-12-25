@@ -85,11 +85,11 @@ const PERMISSION_LABELS: { code: PermissionCode; label: string; desc: string }[]
 ];
 
 export function CosmosManageModal({ open, initialTab = "general", onClose }: CosmosManageModalProps) {
-  const { client } = useMistoSdk();
+  const { client, user } = useMistoSdk();
   const { t } = useI18n();
   const [cosmosList, setCosmosList] = useAtom(cosmosListAtom);
   const [activeKey, setActiveKey] = useAtom(activeCosmosKeyAtom);
-  const persona = useAtomValue(personaAtom);
+  const [persona, setPersona] = useAtom(personaAtom);
   const [roles, setRoles] = useAtom(rolesAtom);
   const [groups, setGroups] = useAtom(channelGroupsAtom);
   const [channels, setChannels] = useAtom(channelsAtom);
@@ -101,15 +101,19 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
   const setHubOpen = useSetAtom(hubOpenAtom);
   const setToast = useSetAtom(toastAtom);
 
+  const currentCosmos = cosmosList.find((c) => c.key === activeKey) ?? cosmosList[0];
+
+  const isOwner =
+    persona === "owner" ||
+    Boolean(currentCosmos?.ownerId && user?.userId && currentCosmos.ownerId === user.userId);
   const canManageChannels =
-    persona === "owner" || persona === "admin" || hasPermission(persona, "manage_channels", roles);
+    isOwner || persona === "admin" || hasPermission(persona, "manage_channels", roles);
   const canManagePosts =
-    persona === "owner" || persona === "admin" || hasPermission(persona, "manage_posts", roles);
+    isOwner || persona === "admin" || hasPermission(persona, "manage_posts", roles);
   const canManageRoles =
-    persona === "owner" || persona === "admin" || hasPermission(persona, "manage_roles", roles);
+    isOwner || persona === "admin" || hasPermission(persona, "manage_roles", roles);
   const canApproveJoin =
-    persona === "owner" || persona === "admin" || hasPermission(persona, "approve_join", roles);
-  const isOwner = persona === "owner";
+    isOwner || persona === "admin" || hasPermission(persona, "approve_join", roles);
 
   const availableTabs = useMemo(() => {
     const tabs: { value: ManageTab; label: string }[] = [];
@@ -156,8 +160,6 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
     }
   }, [tab]);
 
-  const currentCosmos = cosmosList.find((c) => c.key === activeKey) ?? cosmosList[0];
-
   // 宇宙基础设置 & 隐私策略
   const [cosmosNameDraft, setCosmosNameDraft] = useState(currentCosmos?.name ?? "");
   const [cosmosDescDraft, setCosmosDescDraft] = useState(currentCosmos?.desc ?? "");
@@ -174,6 +176,7 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
   const [allowAddFriend, setAllowAddFriend] = useState(true);
   const [allowPrivateChat, setAllowPrivateChat] = useState(true);
   const [dangerAction, setDangerAction] = useState<"transfer" | "dissolve" | null>(null);
+  const [dangerSubmitting, setDangerSubmitting] = useState(false);
   const [transferTargetId, setTransferTargetId] = useState<string>("");
   const [channelPermTarget, setChannelPermTarget] = useState<{ id: string; name: string } | null>(null);
   const [channelPermMap, setChannelPermMap] = useState<Record<string, string[]>>({});
@@ -324,49 +327,58 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
   }
 
   async function confirmDanger() {
+    if (dangerSubmitting) return;
     if (dangerAction === "transfer") {
       const target = members.find((m) => m.id === transferTargetId);
       if (!target) {
         setToast("请选择接任成员");
         return;
       }
-      if (client) {
-        try {
+      setDangerSubmitting(true);
+      try {
+        if (client) {
           await client.cmty.transfer(currentCosmos.key, target.id);
-        } catch (err) {
-          setToast(err instanceof Error ? `转让失败：${err.message}` : "转让社群主失败");
-          return;
         }
+        setCosmosList((prev) =>
+          prev.map((c) => (c.key === currentCosmos.key ? { ...c, ownerId: target.id } : c)),
+        );
+        setPersona("admin");
+        setToast(`已向 ${target.name} 完成社群主转让`);
+        setDangerAction(null);
+      } catch (err) {
+        setToast(err instanceof Error ? `转让失败：${err.message}` : "转让社群主失败");
+      } finally {
+        setDangerSubmitting(false);
       }
-      setToast(`已向 ${target.name} 完成社群主转让`);
-      setDangerAction(null);
       return;
     }
     if (dangerAction === "dissolve") {
-      if (client) {
-        try {
+      setDangerSubmitting(true);
+      try {
+        if (client) {
           await client.cmty.dissolve(currentCosmos.key);
-        } catch (err) {
-          setToast(err instanceof Error ? `解散失败：${err.message}` : "解散社群失败");
-          return;
         }
+        const remaining = cosmosList.filter((c) => c.key !== currentCosmos.key);
+        setCosmosList(remaining);
+        const nextJoined = remaining.find((c) => c.joined);
+        if (nextJoined) {
+          setActiveKey(nextJoined.key);
+          setColdStart(false);
+          setHubOpen(true);
+        } else {
+          setActiveKey("");
+          setActiveChannelId("");
+          setHubOpen(false);
+          setColdStart(true);
+        }
+        setDangerAction(null);
+        onClose();
+        setToast(`社群「${currentCosmos.name}」已解散`);
+      } catch (err) {
+        setToast(err instanceof Error ? `解散失败：${err.message}` : "解散社群失败");
+      } finally {
+        setDangerSubmitting(false);
       }
-      const remaining = cosmosList.filter((c) => c.key !== currentCosmos.key);
-      setCosmosList(remaining);
-      const nextJoined = remaining.find((c) => c.joined);
-      if (nextJoined) {
-        setActiveKey(nextJoined.key);
-        setColdStart(false);
-        setHubOpen(true);
-      } else {
-        setActiveKey("");
-        setActiveChannelId("");
-        setHubOpen(false);
-        setColdStart(true);
-      }
-      setDangerAction(null);
-      onClose();
-      setToast(`社群「${currentCosmos.name}」已解散`);
     }
   }
 
@@ -828,7 +840,7 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                       {groupItems.map((item) => {
                         const meta =
                           item.value === "general"
-                            ? { icon: Settings2, desc: "封面、头像、简介、入群方式与隐私策略" }
+                            ? { icon: Settings2, desc: "封面、头像、简介、隐私策略与高危操作" }
                             : item.value === "channels"
                               ? { icon: Hash, desc: "分组排序、文字/语音频道与私有授权" }
                               : item.value === "roles"
@@ -885,6 +897,35 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                   </div>
                 );
               })}
+              {isOwner && (
+                <div className="mt-4">
+                  <div className="mb-1.5 px-2 text-[11.5px] font-semibold tracking-wide text-[var(--e-danger)]">
+                    高危操作
+                  </div>
+                  <div className="overflow-hidden rounded-[14px] border border-[var(--e-border)] bg-[var(--e-surface)]">
+                    <button
+                      type="button"
+                      onClick={() => setDangerAction("dissolve")}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-3 text-left transition active:bg-[var(--e-danger-soft)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-[var(--e-danger-soft)] text-[var(--e-danger)]">
+                          <Trash2 className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-semibold text-[var(--e-danger)]">
+                            解散当前社群
+                          </div>
+                          <div className="mt-0.5 truncate text-[11.5px] text-[var(--e-muted)]">
+                            永久解散并从社群列表移除（需二次确认）
+                          </div>
+                        </div>
+                      </div>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[var(--e-danger)]" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -953,6 +994,18 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                 </button>
               );
             })}
+            {isOwner && (
+              <div className="mt-auto border-t border-[var(--e-border-subtle)] pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDangerAction("dissolve")}
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium text-[var(--e-danger)] transition-colors hover:bg-[var(--e-danger-soft)]"
+                >
+                  <Trash2 className="h-4 w-4 shrink-0" />
+                  <span className="truncate">解散社群</span>
+                </button>
+              </div>
+            )}
           </aside>
 
           {/* 右侧独立滚动内容区（移动端在 menu 态隐藏，仅在 detail 态展示） */}
@@ -2226,11 +2279,17 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
         size="sm"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDangerAction(null)}>
+            <Button variant="ghost" disabled={dangerSubmitting} onClick={() => setDangerAction(null)}>
               取消
             </Button>
-            <Button variant="danger" onClick={() => void confirmDanger()}>
-              {dangerAction === "transfer" ? "确认转让" : "确认解散"}
+            <Button variant="danger" disabled={dangerSubmitting} onClick={() => void confirmDanger()}>
+              {dangerSubmitting
+                ? dangerAction === "transfer"
+                  ? "转让中…"
+                  : "解散中…"
+                : dangerAction === "transfer"
+                  ? "确认转让"
+                  : "确认解散"}
             </Button>
           </>
         }
