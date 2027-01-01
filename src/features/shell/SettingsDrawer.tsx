@@ -7,7 +7,6 @@ import { useAtom, useAtomValue, useSetAtom } from "jotai";
 import {
   AlertCircle,
   Bookmark,
-  Check,
   CheckCheck,
   ChevronLeft,
   ChevronRight,
@@ -85,10 +84,10 @@ import {
   type DeviceSessionsSnapshot,
 } from "@/adapters/sdk/deviceSessions";
 import { DeviceSessionsDialog } from "./DeviceSessionsDialog";
+import { EditProfileDialog, formatSexLabel } from "./EditProfileDialog";
 import {
   bridgeDeactivateAccount,
   bridgeTranslate,
-  bridgeUpdateNickname,
   createRequestId,
 } from "@/adapters/sdk/mistoBridge";
 import {
@@ -161,7 +160,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
   const setCosmosList = useSetAtom(cosmosListAtom);
   const setMembers = useSetAtom(cosmosMembersAtom);
   const [blockedUsers, setBlockedUsers] = useAtom(blockedUsersAtom);
-  const [profile, setProfile] = useAtom(profileInfoAtom);
+  const [profile] = useAtom(profileInfoAtom);
   const [activeCall, setActiveCall] = useAtom(activeCallAtom);
   const { joinedRoom } = useVoiceRoom();
   const callStartingRef = useRef(false);
@@ -254,8 +253,6 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
   const [autoTranslate, setAutoTranslate] = useState(true);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
-  const [profileNameDraft, setProfileNameDraft] = useState(profile.name);
-  const [profileBioDraft, setProfileBioDraft] = useState(profile.bio);
   const [blacklistOpen, setBlacklistOpen] = useState(false);
   const [legalOpen, setLegalOpen] = useState(false);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
@@ -397,6 +394,8 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
   const prevDmScrollKeyRef = useRef<string>("");
   const dmStickToBottomUntilRef = useRef<number>(0);
 
+  const currentUserId = user?.userId ?? "";
+
   // 无论从首页故事条、频道成员还是抽屉会话列表点开 1v1 私聊，统一拉取真实会话历史并清零未读
   useEffect(() => {
     if (drawer !== "messages" || !activePeerId) {
@@ -408,7 +407,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
     loadedDmKeyRef.current = loadKey;
 
     setPeers((prev) => prev.map((p) => (p.id === activePeerId ? { ...p, unread: 0 } : p)));
-    if (!client || !user || !activePeerConvId) return;
+    if (!client || !currentUserId || !activePeerConvId) return;
 
     let cancelled = false;
     void (async () => {
@@ -424,7 +423,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
 
         const applyRows = (rows: DmHistoryRow[], hasMore: boolean) => {
           const mappedMsgs: DmMessage[] = rows.map((row) =>
-            dmMessageFromRow(row, user.userId, locale),
+            dmMessageFromRow(row, currentUserId, locale),
           );
           const maxSeq = Math.max(
             page.convMaxSeq ?? 0,
@@ -482,7 +481,7 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
     return () => {
       cancelled = true;
     };
-  }, [drawer, activePeerId, activePeerConvId, client, user, setPeers]);
+  }, [drawer, activePeerId, activePeerConvId, client, currentUserId, locale, setPeers]);
 
   useEffect(() => {
     if (drawer !== "messages" || !activePeerId) {
@@ -2691,33 +2690,55 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
           {drawer === "settings" && (
             <div className="flex-1 space-y-5 overflow-y-auto bg-[var(--e-bg)] p-4 text-[13px]">
               {/* 个人资料卡片 */}
-              <div className="flex items-center justify-between rounded-[16px] bg-[var(--e-surface)] p-4 shadow-[0_4px_18px_rgba(20,22,31,0.04)]">
-                <div className="flex min-w-0 items-center gap-3">
-                  <MistoAvatar
-                    src={user?.avatar}
-                    fallback={(user?.nickname || profile.name).slice(0, 1) || "M"}
-                    alt={user?.nickname || profile.name}
-                    className="h-11 w-11 rounded-full text-[15px] shadow-sm"
-                  />
-                  <div className="min-w-0">
-                    <div className="truncate text-[14.5px] font-semibold text-[var(--e-ink)]">
-                      {user?.nickname || profile.name}
+              {(() => {
+                const displayName = user?.nickname || profile.name || "Misto";
+                const displayAvatar = user?.avatar ?? (profile.avatar || undefined);
+                const displayBio = (user?.signature ?? profile.bio ?? "").trim() || "奇点成员";
+                const sexLabel = formatSexLabel(
+                  typeof user?.sex === "number" ? user.sex : profile.sex,
+                );
+                const regionText = (user?.region ?? profile.region ?? "").trim();
+                const metaLine = [sexLabel, regionText].filter(Boolean).join(" · ");
+                return (
+                  <div className="flex items-center justify-between gap-3 rounded-[16px] bg-[var(--e-surface)] p-4 shadow-[0_4px_18px_rgba(20,22,31,0.04)]">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setEditProfileOpen(true)}
+                        aria-label="编辑头像与个人资料"
+                        className="shrink-0 cursor-pointer rounded-full transition hover:brightness-95"
+                      >
+                        <MistoAvatar
+                          src={displayAvatar}
+                          fallback={Array.from(displayName.trim())[0] || "M"}
+                          alt={displayName}
+                          className="h-11 w-11 rounded-full text-[15px] shadow-sm"
+                        />
+                      </button>
+                      <div className="min-w-0">
+                        <div className="truncate text-[14.5px] font-semibold text-[var(--e-ink)]">
+                          {displayName}
+                        </div>
+                        <div className="truncate text-[12px] text-[var(--e-muted)]">
+                          {displayBio}
+                        </div>
+                        {metaLine && (
+                          <div className="mt-0.5 truncate text-[11px] text-[var(--e-muted)]/85">
+                            {metaLine}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <div className="truncate text-[12px] text-[var(--e-muted)]">{profile.bio}</div>
+                    <Button
+                      variant="soft"
+                      size="sm"
+                      onClick={() => setEditProfileOpen(true)}
+                    >
+                      {t.drawer.editProfile}
+                    </Button>
                   </div>
-                </div>
-                <Button
-                  variant="soft"
-                  size="sm"
-                  onClick={() => {
-                    setProfileNameDraft(profile.name);
-                    setProfileBioDraft(profile.bio);
-                    setEditProfileOpen(true);
-                  }}
-                >
-                  {t.drawer.editProfile}
-                </Button>
-              </div>
+                );
+              })()}
 
               {/* 全局个人收藏入口（跨社群干货收藏统一归档） */}
               <button
@@ -3263,60 +3284,10 @@ export function SettingsDrawer({ onOpenReport }: SettingsDrawerProps) {
       </Dialog>
 
       {/* 编辑个人资料 */}
-      <Dialog
+      <EditProfileDialog
         open={editProfileOpen}
         onClose={() => setEditProfileOpen(false)}
-        title="编辑个人资料"
-        size="sm"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setEditProfileOpen(false)}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              onClick={async () => {
-                const trimmed = profileNameDraft.trim();
-                if (trimmed) {
-                  if (client) {
-                    try {
-                      await bridgeUpdateNickname(client, trimmed, profileBioDraft.trim());
-                    } catch (err) {
-                      setToast(err instanceof Error ? `资料保存失败：${err.message}` : "资料保存失败");
-                      return;
-                    }
-                  }
-                  setProfile({ name: trimmed, bio: profileBioDraft.trim() });
-                  setToast("个人资料已更新");
-                }
-                setEditProfileOpen(false);
-              }}
-            >
-              <Check className="h-3.5 w-3.5" />
-              保存
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <label className="block">
-            <span className="mb-1 block text-[12px] text-[var(--e-muted)]">昵称</span>
-            <input
-              value={profileNameDraft}
-              onChange={(e) => setProfileNameDraft(e.target.value)}
-              className="h-9 w-full rounded-[9px] border border-[var(--e-border)] bg-[var(--e-subtle)] px-3 text-[13px] text-[var(--e-ink)] outline-none"
-            />
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-[12px] text-[var(--e-muted)]">个性签名 / Misto ID</span>
-            <input
-              value={profileBioDraft}
-              onChange={(e) => setProfileBioDraft(e.target.value)}
-              className="h-9 w-full rounded-[9px] border border-[var(--e-border)] bg-[var(--e-subtle)] px-3 text-[13px] text-[var(--e-ink)] outline-none"
-            />
-          </label>
-        </div>
-      </Dialog>
+      />
 
       {/* 登录设备管理（多端登录状态 / 移除其他设备） */}
       <DeviceSessionsDialog

@@ -12,7 +12,9 @@ import { useMistoSdk } from "@/adapters/sdk/MistoSdkProvider";
 import type { AuthChannel } from "@/adapters/sdk/clientAuthConfig";
 import {
   findDuplicateAccountField,
+  findLoginCaptchaChallenge,
   type DuplicateAccountField,
+  type LoginCaptchaChallengeKind,
 } from "@/adapters/sdk/authErrors";
 
 const APP_FULL_NAME = process.env.NEXT_PUBLIC_APP_FULL_NAME || "奇点";
@@ -60,6 +62,7 @@ export default function LoginPage() {
   const [code, setCode] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [captchaImage, setCaptchaImage] = useState("");
+  const [loginCaptchaRequired, setLoginCaptchaRequired] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
 
   const [agreed, setAgreed] = useState(false); // 合规要求：默认不勾选
@@ -92,9 +95,12 @@ export default function LoginPage() {
     () => authConfig?.login ?? DEFAULT_FALLBACK_CHANNELS,
     [authConfig],
   );
+  // 配置拉取期间先用默认渠道渲染表单，避免整块骨架屏长时间阻塞首屏输入
   const registerChannels = useMemo(
-    () => authConfig?.register ?? (configured ? [] : DEFAULT_FALLBACK_CHANNELS),
-    [authConfig, configured],
+    () =>
+      authConfig?.register ??
+      (configured && !authConfigLoading ? [] : DEFAULT_FALLBACK_CHANNELS),
+    [authConfig, configured, authConfigLoading],
   );
 
   const activeChannels = mode === "login" ? loginChannels : registerChannels;
@@ -104,6 +110,10 @@ export default function LoginPage() {
     mode === "register" &&
     activeMethod === "account" &&
     Boolean(authConfig?.enableCaptchaForRegister);
+  const needsLoginImageCaptcha =
+    mode === "login" && (loginCaptchaRequired || Boolean(authConfig?.requireCaptchaForLogin));
+  const needsImageCaptcha = needsAccountImageCaptcha || needsLoginImageCaptcha;
+  const imageCaptchaScene = mode === "register" ? "register" : "login";
   const needsContactCode =
     mode === "register" && (activeMethod === "phone" || activeMethod === "email");
 
@@ -127,9 +137,9 @@ export default function LoginPage() {
   }, [user, router, redirectTo]);
 
   useEffect(() => {
-    if (!needsAccountImageCaptcha) return;
+    if (!needsImageCaptcha) return;
     let cancelled = false;
-    void requestImageCaptcha("register")
+    void requestImageCaptcha(imageCaptchaScene)
       .then((img) => {
         if (!cancelled) setCaptchaImage(img);
       })
@@ -137,7 +147,7 @@ export default function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, [needsAccountImageCaptcha, requestImageCaptcha]);
+  }, [needsImageCaptcha, imageCaptchaScene, requestImageCaptcha]);
 
   const handleSendCode = async () => {
     if (!contact.trim()) {
@@ -157,12 +167,36 @@ export default function LoginPage() {
     }
   };
 
-  const handleRefreshImageCaptcha = async () => {
+  const handleRefreshImageCaptcha = async (scene: string = imageCaptchaScene) => {
     try {
-      const img = await requestImageCaptcha("register");
+      const img = await requestImageCaptcha(scene);
       setCaptchaImage(img);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "图形验证码获取失败");
+    }
+  };
+
+  /** 登录命中 1-RTT 图形验证码挑战（5015040/5015050/5015060）时，展开并立即刷新图形码。 */
+  const handleLoginCaptchaChallenge = (kind: LoginCaptchaChallengeKind) => {
+    const alreadyVisible = needsLoginImageCaptcha;
+    setLoginCaptchaRequired(true);
+    setCode("");
+    setCaptchaImage("");
+    if (kind === "required" && !alreadyVisible) {
+      setNotice("请完成图形验证码校验后继续登录");
+      setFeedback("");
+    } else if (kind === "expired") {
+      setNotice("");
+      setFeedback("图形验证码已过期，已为您刷新，请重新输入");
+    } else if (kind === "invalid") {
+      setNotice("");
+      setFeedback("图形验证码错误，已为您刷新，请重新输入");
+    } else {
+      setNotice("");
+      setFeedback("请输入图形验证码后重试");
+    }
+    if (alreadyVisible) {
+      void handleRefreshImageCaptcha("login");
     }
   };
 
@@ -207,7 +241,7 @@ export default function LoginPage() {
       setFeedback("当前需要填写邀请码才可注册");
       return;
     }
-    if ((needsContactCode || needsAccountImageCaptcha) && !code.trim()) {
+    if ((needsContactCode || needsImageCaptcha) && !code.trim()) {
       setFeedback("请输入验证码");
       return;
     }
@@ -230,13 +264,17 @@ export default function LoginPage() {
           account,
           contact,
           password,
+          captchaAnswer: needsLoginImageCaptcha ? code : undefined,
         });
       }
       router.replace(redirectTo);
     } catch (err) {
       const duplicateField = mode === "register" ? findDuplicateAccountField(err) : null;
+      const captchaChallenge = mode === "login" ? findLoginCaptchaChallenge(err) : null;
       if (duplicateField) {
         handleDuplicateAccount(duplicateField);
+      } else if (captchaChallenge) {
+        handleLoginCaptchaChallenge(captchaChallenge);
       } else {
         setFeedback(err instanceof Error ? err.message : "认证失败，请重试");
       }
@@ -259,27 +297,11 @@ export default function LoginPage() {
           </h1>
           <p className="text-xs text-[var(--e-muted)]">
             {authConfigLoading
-              ? "正在同步服务端登录配置…"
+              ? "正在同步登录方式，可先填写信息"
               : "少爬楼，多同频 · AI 轻兴趣社群"}
           </p>
         </div>
 
-        {/* 刷新恢复登录态或拉取后台认证配置时展示骨架图 */}
-        {restoring || authConfigLoading ? (
-          <div className="space-y-3.5 py-1" aria-busy="true" aria-label="正在加载登录配置">
-            <div className="mx-auto h-8 w-44 animate-pulse rounded-full bg-[var(--e-subtle)]" />
-            <div className="space-y-2">
-              <div className="h-3 w-12 animate-pulse rounded bg-[var(--e-subtle)]" />
-              <div className="h-10 w-full animate-pulse rounded-[12px] bg-[var(--e-subtle)]" />
-            </div>
-            <div className="space-y-2">
-              <div className="h-3 w-12 animate-pulse rounded bg-[var(--e-subtle)]" />
-              <div className="h-10 w-full animate-pulse rounded-[12px] bg-[var(--e-subtle)]" />
-            </div>
-            <div className="h-10 w-full animate-pulse rounded-[12px] bg-[var(--e-active)]" />
-          </div>
-        ) : (
-        <>
         {/* 仅当后台配置开放 2 种及以上渠道时展示切换槽 */}
         {activeChannels.length >= 2 && (
           <div className="flex justify-center">
@@ -358,7 +380,7 @@ export default function LoginPage() {
               </div>
             )}
 
-            {needsAccountImageCaptcha && (
+            {needsImageCaptcha && (
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-[var(--e-ink2)]">图形验证码</label>
                 <div className="flex items-center gap-2">
@@ -421,7 +443,7 @@ export default function LoginPage() {
             <Button
               type="submit"
               variant="primary"
-              disabled={submitting || restoring || authConfigLoading}
+              disabled={submitting || restoring}
               className="w-full h-10 text-sm"
             >
               {submitting
@@ -444,6 +466,8 @@ export default function LoginPage() {
                 setFeedback("");
                 setNotice("");
                 setCode("");
+                setCaptchaImage("");
+                setLoginCaptchaRequired(false);
                 setCodeSent(false);
               }}
               className="text-xs text-[var(--e-accent)] hover:underline cursor-pointer"
@@ -451,8 +475,6 @@ export default function LoginPage() {
               {mode === "login" ? "没有账号？去注册" : "已有账号？返回登录"}
             </button>
           </div>
-        )}
-        </>
         )}
 
         {notice && (

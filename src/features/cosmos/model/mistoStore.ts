@@ -252,7 +252,21 @@ export const friendRequestsAtom = atom<FriendRequestItem[]>([]);
 export const joinRequestsAtom = atom<JoinRequest[]>([]);
 export const blockedUsersAtom = atom<BlockedUserItem[]>([]);
 
-export const profileInfoAtom = atom({ name: "", bio: "" });
+export interface ProfileInfo {
+  name: string;
+  bio: string;
+  avatar?: string;
+  sex?: number;
+  region?: string;
+}
+
+export const profileInfoAtom = atom<ProfileInfo>({
+  name: "",
+  bio: "",
+  avatar: "",
+  sex: 0,
+  region: "",
+});
 export const activeCallAtom = atom<ActiveCallState | null>(null);
 export const incomingAlertsAtom = atom<IncomingMessageAlert[]>([]);
 export const systemNotificationsAtom = atom<SystemNotifItem[]>([]);

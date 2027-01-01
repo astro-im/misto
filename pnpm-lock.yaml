@@ -13,7 +13,7 @@ importers:
         version: file:vendor/astro-proto-1.1.5.tgz(protobufjs@7.6.6)
       '@astro/sdk':
         specifier: file:vendor/astro-sdk-1.1.5.tgz
-        version: file:vendor/astro-sdk-1.1.5.tgz(protobufjs@7.6.6)(ws@8.23.1)
+        version: file:vendor/astro-sdk-1.1.5.tgz(@astro/proto@file:vendor/astro-proto-1.1.5.tgz(protobufjs@7.6.6))(protobufjs@7.6.6)(ws@8.23.1)
       agora-rtc-sdk-ng:
         specifier: 4.24.8
         version: 4.24.8
@@ -116,16 +116,17 @@ packages:
     resolution: {integrity: sha512-K1A6z8tS3XsmCMM86xoWdn7Fkdn9m6RSVtocUrJYIwZnFVkng/PvkEoWtOWmP+Scc6saYWHWZYbndEEXxl24jw==}
 
   '@astro/proto@file:vendor/astro-proto-1.1.5.tgz':
-    resolution: {integrity: sha512-g+PnVLH3CD7nFQHQH34jB4XEYxWZDWE7ZHvnZbHyXgfpw4O7LS/MGE8qfXuljaWCMcrwany7/S9QPXdglebYkg==, tarball: file:vendor/astro-proto-1.1.5.tgz}
+    resolution: {integrity: sha512-rTd/WmNkKbfTJNyUkWqX768CztnBcrGCoS6yzmDrSpnfeMInxxVjjAU1vGlo3hQsOAXjhNtC4z0ufJaMDpb0Tw==, tarball: file:vendor/astro-proto-1.1.5.tgz}
     version: 1.1.5
     peerDependencies:
       protobufjs: ^6.11.4 || ^7.0.0
 
   '@astro/sdk@file:vendor/astro-sdk-1.1.5.tgz':
-    resolution: {integrity: sha512-ILRMZx6uK23gU52iOjVFu8Ek0ZBHhoam0SPVDXcx4HjKgygAFvY9oFNNfuTvj7jzNHiyhgpAqdIsbE51fBdL6g==, tarball: file:vendor/astro-sdk-1.1.5.tgz}
+    resolution: {integrity: sha512-RH9WI98yfcN+60zoESMhbXz4tTXZfNmBrqZgW/R3vMhaAjdDlgw4V7FxaHf/Gfk0a18lvoZ0LUwAqln8te921A==, tarball: file:vendor/astro-sdk-1.1.5.tgz}
     version: 1.1.5
     engines: {node: '>=14.0.0'}
     peerDependencies:
+      '@astro/proto': 1.1.5
       '@react-native-async-storage/async-storage': '*'
       protobufjs: ^6.11.4 || ^7.0.0
       react-native-quick-crypto: '*'
@@ -2425,8 +2426,9 @@ snapshots:
     dependencies:
       protobufjs: 7.6.6
 
-  '@astro/sdk@file:vendor/astro-sdk-1.1.5.tgz(protobufjs@7.6.6)(ws@8.23.1)':
+  '@astro/sdk@file:vendor/astro-sdk-1.1.5.tgz(@astro/proto@file:vendor/astro-proto-1.1.5.tgz(protobufjs@7.6.6))(protobufjs@7.6.6)(ws@8.23.1)':
     dependencies:
+      '@astro/proto': file:vendor/astro-proto-1.1.5.tgz(protobufjs@7.6.6)
       '@noble/ciphers': 2.5.0
       '@noble/curves': 2.5.0
       '@noble/hashes': 2.5.0

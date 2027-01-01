@@ -118,8 +118,7 @@ export function RichArticleEditor({
     setUploadErr("");
     try {
       for (const file of files) {
-        const up = await client.attachment.uploadFile(file, {
-          scene: "article_image",
+        const up = await client.attachment.uploadArticleImage(file, {
           fileName: file.name || "image.png",
           mimeType: file.type || "image/png",
         });

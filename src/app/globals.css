@@ -275,6 +275,13 @@ select {
   background-size: 180px 180px;
 }
 
+/* 小屏设备跳过全屏 feTurbulence 噪点层的首次栅格化开销 */
+@media (max-width: 640px) {
+  .misto-backdrop-grain {
+    display: none;
+  }
+}
+
 @keyframes misto-voice-ripple {
   0% {
     transform: scale(1);

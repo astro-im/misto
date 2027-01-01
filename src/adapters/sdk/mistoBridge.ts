@@ -76,13 +76,58 @@ export async function bridgeSubmitReport(
   return { complaintId: res?.complaintId };
 }
 
+export interface UserProfileUpdateInput {
+  nickname?: string;
+  avatar?: string;
+  signature?: string;
+  sex?: number;
+  region?: string;
+}
+
+export async function bridgeUploadAvatar(
+  client: IMClient,
+  file: File,
+): Promise<string> {
+  const up = await client.attachment.uploadAvatar(file, {
+    fileName: file.name,
+    mimeType: file.type,
+  });
+  const url =
+    up.url || up.previewUrl || (await client.attachment.getPreviewUrl(up.attachmentId));
+  if (!url) {
+    throw new Error("未获取到有效的头像地址");
+  }
+  return url;
+}
+
+export async function bridgeUpdateProfile(
+  client: IMClient | null,
+  input: UserProfileUpdateInput,
+): Promise<UserProfileUpdateInput> {
+  const updates: UserProfileUpdateInput = {};
+  if (input.nickname !== undefined) updates.nickname = input.nickname.trim();
+  if (input.avatar !== undefined) updates.avatar = input.avatar.trim();
+  if (input.signature !== undefined) updates.signature = input.signature.trim();
+  if (input.sex !== undefined) updates.sex = input.sex;
+  if (input.region !== undefined) updates.region = input.region.trim();
+
+  if (!client) return updates;
+  const updated = await client.user.updateUserInfo(updates);
+  return {
+    nickname: updated?.nickname?.trim() || updates.nickname,
+    avatar: updated?.avatar !== undefined ? updated.avatar : updates.avatar,
+    signature: updated?.signature !== undefined ? updated.signature : updates.signature,
+    sex: typeof updated?.sex === "number" ? updated.sex : updates.sex,
+    region: updated?.region !== undefined ? updated.region : updates.region,
+  };
+}
+
 export async function bridgeUpdateNickname(
   client: IMClient | null,
   nickname: string,
   signature?: string,
 ): Promise<void> {
-  if (!client) return;
-  await client.user.updateUserInfo({
+  await bridgeUpdateProfile(client, {
     nickname,
     ...(signature !== undefined ? { signature } : {}),
   });

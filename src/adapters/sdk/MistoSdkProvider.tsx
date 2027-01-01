@@ -31,6 +31,9 @@ export interface MistoUser {
   userId: string;
   nickname: string;
   avatar?: string;
+  signature?: string;
+  sex?: number;
+  region?: string;
 }
 
 export interface RegisterChannelInput {
@@ -47,6 +50,7 @@ export interface LoginChannelInput {
   account?: string;
   contact?: string;
   password: string;
+  captchaAnswer?: string;
 }
 
 export interface MistoSdkContextValue {
@@ -65,6 +69,7 @@ export interface MistoSdkContextValue {
   registerWithChannel: (input: RegisterChannelInput) => Promise<void>;
   loginWithAccount: (account: string, password: string) => Promise<void>;
   registerWithAccount: (account: string, password: string) => Promise<void>;
+  patchUserProfile: (patch: Partial<Omit<MistoUser, "userId">>) => void;
   logout: () => Promise<void>;
 }
 
@@ -94,6 +99,8 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
 
   const clientRef = useRef<IMClient | null>(null);
   const authClientRef = useRef<AuthClient | null>(null);
+  /** 匿名 AuthClient 的单飞 Promise：启动配置拉取与用户提前提交共用同一连接，避免重复实例化 */
+  const authClientPromiseRef = useRef<Promise<AuthClient> | null>(null);
   const captchaIdRef = useRef<string>("");
   const unwatchRef = useRef<() => void>(() => {});
   /** 被踢下线的提示：匿名配置拉取结束后不要被 setError(null) 冲掉。 */
@@ -162,19 +169,60 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
     };
     im.on("connection:kicked", onKicked);
 
-    unwatchRef.current = () => {
-      stopWatch();
-      im.off("connection:kicked", onKicked);
-    };
-
     const current = im.user.getCurrentUser();
     const uid = current?.userId || fallbackUserId;
     setUser({
       userId: uid,
-      nickname: current?.nickname || uid,
+      nickname: current?.nickname?.trim() || uid,
       avatar: current?.avatar || undefined,
+      signature: current?.signature ?? undefined,
+      sex: typeof current?.sex === "number" ? current.sex : undefined,
+      region: current?.region ?? undefined,
     });
+
+    const unsubProfileChanged = im.user.on("profileChanged", (event) => {
+      if (clientRef.current !== im) return;
+      if (!event?.userId || event.userId.trim() !== uid) return;
+      setUser((prev) => {
+        if (!prev || prev.userId !== uid) return prev;
+        const nextNickname = event.profile?.nickname?.trim();
+        const hasAvatar = typeof event.profile?.avatar === "string";
+        const hasSignature = typeof event.profile?.signature === "string";
+        return {
+          ...prev,
+          ...(nextNickname ? { nickname: nextNickname } : {}),
+          ...(hasAvatar ? { avatar: event.profile.avatar?.trim() || undefined } : {}),
+          ...(hasSignature ? { signature: event.profile.signature } : {}),
+        };
+      });
+    });
+
+    unwatchRef.current = () => {
+      stopWatch();
+      im.off("connection:kicked", onKicked);
+      unsubProfileChanged();
+    };
+
     setError(null);
+    void im.user
+      .getProfile(uid)
+      .then((profile) => {
+        if (clientRef.current !== im || !profile) return;
+        setUser((prev) => {
+          if (!prev || prev.userId !== uid) return prev;
+          return {
+            ...prev,
+            nickname: profile.nickname?.trim() || prev.nickname,
+            avatar: profile.avatar !== undefined ? profile.avatar?.trim() || undefined : prev.avatar,
+            signature: profile.signature !== undefined ? profile.signature : prev.signature,
+            sex: typeof profile.sex === "number" ? profile.sex : prev.sex,
+            region: profile.region !== undefined ? profile.region : prev.region,
+          };
+        });
+      })
+      .catch(() => {
+        /* 首屏拉取完整个人资料失败时保留登录态基础字段 */
+      });
     void im.openUserStore(uid).catch(() => {
       /* 本地存储打开失败不阻塞已认证会话 */
     });
@@ -182,6 +230,31 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
       /* 会话态配置同步失败不阻塞已登录状态 */
     });
   }, []);
+
+  const ensureAuthClient = useCallback(async (): Promise<AuthClient> => {
+    if (!configured) {
+      throw new Error(
+        "尚未在 .env.local 配置 NEXT_PUBLIC_IM_APP_ID、NEXT_PUBLIC_IM_CLIENT_SECRET 与导航地址",
+      );
+    }
+    if (authClientRef.current) return authClientRef.current;
+    if (authClientPromiseRef.current) return authClientPromiseRef.current;
+
+    const pending = (async () => {
+      const { createAuthClient } = await import("@astro/sdk/browser/auth");
+      const auth = createAuthClient(config);
+      auth.on?.("error", () => {});
+      await auth.connect();
+      authClientRef.current = auth;
+      return auth;
+    })();
+    authClientPromiseRef.current = pending;
+    const clearPending = () => {
+      if (authClientPromiseRef.current === pending) authClientPromiseRef.current = null;
+    };
+    void pending.then(clearPending, clearPending);
+    return pending;
+  }, [configured, config]);
 
   // 冷启动：先尝试 smartLogin 恢复会话；未登录则建立匿名 AuthClient 并拉取后台登录配置
   useEffect(() => {
@@ -228,20 +301,22 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
 
       // 未登录态：建立匿名 AuthClient 并拉取后台登录/注册方式配置
       setAuthConfigLoading(true);
+      let anonymousAuth: AuthClient | null = null;
       try {
-        const { createAuthClient } = await import("@astro/sdk/browser/auth");
-        if (cancelled) return;
-        authClientRef.current?.dispose();
-        const auth = createAuthClient(config);
-        auth.on?.("error", () => {});
-        authClientRef.current = auth;
-        await auth.connect();
+        const auth = await ensureAuthClient();
+        anonymousAuth = auth;
         if (cancelled) {
-          auth.dispose();
+          try {
+            auth.dispose();
+          } catch {
+            /* 已在卸载清理中销毁 */
+          }
+          if (authClientRef.current === auth) authClientRef.current = null;
           return;
         }
         await auth.config.fetch({ startup: "anonymous" });
-        if (cancelled) return;
+        // 用户可能在配置拉取完成前已提交登录并交接该 AuthClient，此时不要再回写匿名态
+        if (cancelled || authClientRef.current !== auth) return;
         setAuthConfig(
           mapClientAuthConfig({
             login: auth.config.getLoginMethods(),
@@ -250,13 +325,14 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
             registerInviteCode: auth.config.get("register_invite_code"),
             registerSwitchAccount: auth.config.get("register_switch_account"),
             enableCaptchaForRegister: auth.config.get("enable_captcha_for_register"),
+            loginCaptchaThreshold: auth.config.get("login_captcha_threshold"),
           }),
         );
         setAvailability("offline");
         // 被踢下线的提示需要保留到用户看到登录页，不能被匿名配置成功后的清空覆盖
         setError(sessionNoticeRef.current);
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && anonymousAuth && authClientRef.current === anonymousAuth) {
           setAvailability("offline");
           setError(extractErrorMessage(err, "获取登录配置失败，请检查网络连接"));
         }
@@ -270,31 +346,17 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
       unwatchRef.current();
       authClientRef.current?.dispose();
       authClientRef.current = null;
+      authClientPromiseRef.current = null;
       clientRef.current?.dispose();
       clientRef.current = null;
     };
-  }, [configured, config, bindImClient, authAttempt]);
-
-  const ensureAuthClient = useCallback(async (): Promise<AuthClient> => {
-    if (!configured) {
-      throw new Error(
-        "尚未在 .env.local 配置 NEXT_PUBLIC_IM_APP_ID、NEXT_PUBLIC_IM_CLIENT_SECRET 与导航地址",
-      );
-    }
-    if (authClientRef.current) return authClientRef.current;
-    const { createAuthClient } = await import("@astro/sdk/browser/auth");
-    const auth = createAuthClient(config);
-    auth.on?.("error", () => {});
-    await auth.connect();
-    authClientRef.current = auth;
-    return auth;
-  }, [configured, config]);
+  }, [configured, config, bindImClient, authAttempt, ensureAuthClient]);
 
   const adoptAuthClient = useCallback(
     async (auth: AuthClient) => {
       const { createClient } = await import("@astro/sdk/browser");
+      if (authClientRef.current === auth) authClientRef.current = null;
       const handoff = auth.detachForHandoff();
-      authClientRef.current = null;
       const im = ensureSmartLoginPromotesConnection(
         createClient(
           { ...config, serverUrl: handoff.serverUrl },
@@ -333,30 +395,44 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
   );
 
   const loginWithChannel = useCallback(
-    async ({ method, account = "", contact = "", password }: LoginChannelInput) => {
+    async ({ method, account = "", contact = "", password, captchaAnswer = "" }: LoginChannelInput) => {
       sessionNoticeRef.current = null;
       setError(null);
       setAvailability("connecting");
       const auth = await ensureAuthClient();
       try {
+        const trimmedAnswer = captchaAnswer.trim();
+        const captchaOptions = trimmedAnswer
+          ? { captchaId: captchaIdRef.current || undefined, captchaAnswer: trimmedAnswer }
+          : undefined;
+        if (trimmedAnswer && !captchaIdRef.current) {
+          throw new Error("图形验证码已失效，请点击刷新后重试");
+        }
         if (method === "phone") {
           const phone = contact.trim();
-          await auth.user.login(phone, password, { phone });
+          await auth.user.login(phone, password, { phone, ...captchaOptions });
         } else if (method === "email") {
           const email = contact.trim();
-          await auth.user.login(email, password, { email });
+          await auth.user.login(email, password, { email, ...captchaOptions });
         } else {
-          await auth.user.login(account.trim(), password);
+          await auth.user.login(account.trim(), password, captchaOptions);
         }
+        captchaIdRef.current = "";
         await adoptAuthClient(auth);
       } catch (err) {
+        const failure = toAuthFailure(err, "账号或密码错误，登录失败");
+        setAvailability("offline");
+        if (failure.captchaChallenge) {
+          // 命中 1-RTT 登录图形验证码挑战（5015040/5015050/5015060）：
+          // 保留现有 AuthClient 以便立刻拉取新图形码，并清空已被服务端一次性核销的旧 captchaId
+          captchaIdRef.current = "";
+          throw failure;
+        }
         authClientRef.current?.dispose();
         authClientRef.current = null;
         setAuthAttempt((n) => n + 1);
-        const msg = extractErrorMessage(err, "账号或密码错误，登录失败");
-        setAvailability("offline");
-        setError(msg);
-        throw new Error(msg);
+        setError(failure.message);
+        throw failure;
       }
     },
     [ensureAuthClient, adoptAuthClient],
@@ -426,6 +502,22 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
     [registerWithChannel],
   );
 
+  const patchUserProfile = useCallback((patch: Partial<Omit<MistoUser, "userId">>) => {
+    setUser((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        ...(patch.nickname !== undefined
+          ? { nickname: patch.nickname.trim() || prev.nickname }
+          : {}),
+        ...(patch.avatar !== undefined ? { avatar: patch.avatar.trim() || undefined } : {}),
+        ...(patch.signature !== undefined ? { signature: patch.signature } : {}),
+        ...(patch.sex !== undefined ? { sex: patch.sex } : {}),
+        ...(patch.region !== undefined ? { region: patch.region } : {}),
+      };
+    });
+  }, []);
+
   const logout = useCallback(async () => {
     sessionNoticeRef.current = null;
     const active = clientRef.current;
@@ -470,6 +562,7 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
       registerWithChannel,
       loginWithAccount,
       registerWithAccount,
+      patchUserProfile,
       logout,
     }),
     [
@@ -488,6 +581,7 @@ export function MistoSdkProvider({ children }: { children: ReactNode }) {
       registerWithChannel,
       loginWithAccount,
       registerWithAccount,
+      patchUserProfile,
       logout,
     ],
   );

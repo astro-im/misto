@@ -10,6 +10,7 @@ export interface ClientAuthConfig {
   mustInviteCode: boolean;
   showInviteCode: boolean;
   enableCaptchaForRegister: boolean;
+  requireCaptchaForLogin: boolean;
 }
 
 const CHANNEL_MAP: Record<string, AuthChannel> = {
@@ -52,6 +53,7 @@ export interface ClientAuthConfigInput {
   registerInviteCode?: string;
   registerSwitchAccount?: string;
   enableCaptchaForRegister?: string;
+  loginCaptchaThreshold?: string;
 }
 
 /**
@@ -73,5 +75,6 @@ export function mapClientAuthConfig(input: ClientAuthConfigInput): ClientAuthCon
     mustInviteCode,
     showInviteCode: mustInviteCode || isConfigTrue(input.registerInviteCode),
     enableCaptchaForRegister: isConfigTrue(input.enableCaptchaForRegister),
+    requireCaptchaForLogin: input.loginCaptchaThreshold?.trim() === "0",
   };
 }

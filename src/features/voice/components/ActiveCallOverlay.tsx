@@ -154,8 +154,9 @@ export function ActiveCallOverlay() {
   ]);
 
   // 通话进入 connected 状态后自动接入 RTC 音视频流
+  const currentUserId = user?.userId ?? "";
   useEffect(() => {
-    if (!isConnected || !client || !user || !roomId || !callId) return;
+    if (!isConnected || !client || !currentUserId || !roomId || !callId) return;
     const abort = new AbortController();
     let disposed = false;
 
@@ -173,7 +174,7 @@ export function ActiveCallOverlay() {
         setMediaProvider(credential.channelType.trim().toUpperCase() || "RTC");
         const mediaRoom = await createVendorRoom(
           credential,
-          user.userId,
+          currentUserId,
           {
             playbackBlocked: (resume) => setResumeAudioFn(() => resume),
             playbackFailed: () => setToast("远端音频播放受阻，请点击恢复声音"),
@@ -233,7 +234,7 @@ export function ActiveCallOverlay() {
       setNetworkLevel(null);
       setMediaProvider("RTC");
     };
-  }, [isConnected, client, user, callId, roomId, peerId, isVideo, setToast]);
+  }, [isConnected, client, currentUserId, callId, roomId, peerId, isVideo, setToast]);
 
   if (!activeCall || typeof document === "undefined") return null;
 

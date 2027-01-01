@@ -25,16 +25,17 @@ export function AmbientBackdrop({
       />
 
       {/* 2. 三组慢速呼吸漂移光晕（左上靛紫、右上冰青、左下樱粉） */}
+      {/* --e-aura-* 已是向透明衰减的径向渐变，无需再叠加大尺寸 filter: blur，避免首屏高开销栅格化 */}
       <div
-        className="misto-drift absolute -top-36 -left-24 h-[640px] w-[640px] rounded-full opacity-95 blur-3xl"
+        className="misto-drift absolute -top-36 -left-24 h-[640px] w-[640px] rounded-full opacity-95"
         style={{ background: "var(--e-aura-1)" }}
       />
       <div
-        className="misto-drift-slow absolute -top-24 -right-16 h-[620px] w-[620px] rounded-full opacity-90 blur-3xl"
+        className="misto-drift-slow absolute -top-24 -right-16 h-[620px] w-[620px] rounded-full opacity-90"
         style={{ background: "var(--e-aura-3)" }}
       />
       <div
-        className="misto-drift absolute -bottom-40 left-[12%] h-[580px] w-[680px] rounded-full opacity-90 blur-3xl"
+        className="misto-drift absolute -bottom-40 left-[12%] h-[580px] w-[680px] rounded-full opacity-90"
         style={{ background: "var(--e-aura-2)" }}
       />
 

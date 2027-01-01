@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   AuthFailure,
   findDuplicateAccountField,
+  findLoginCaptchaChallenge,
   toAuthFailure,
 } from "./authErrors";
 
@@ -47,5 +48,19 @@ describe("toAuthFailure", () => {
   it("uses the fallback only when the error carries no message", () => {
     expect(toAuthFailure(undefined, "注册失败").message).toBe("注册失败");
     expect(toAuthFailure({ code: 5033020 }, "注册失败").duplicateField).toBe("account");
+  });
+
+  it("preserves login 1-RTT captcha challenge kinds from codes and messages", () => {
+    expect(findLoginCaptchaChallenge(codedError("需要图形验证码", 5015040))).toBe("required");
+    expect(findLoginCaptchaChallenge(codedError("图形验证码错误", 5015050))).toBe("invalid");
+    expect(findLoginCaptchaChallenge(codedError("图形验证码已过期", 5015060))).toBe("expired");
+    expect(findLoginCaptchaChallenge(new Error("CAPTCHA_REQUIRED"))).toBe("required");
+    expect(findLoginCaptchaChallenge(new Error("验证码错误"))).toBe("invalid");
+    expect(findLoginCaptchaChallenge(new Error("验证码已过期"))).toBe("expired");
+    expect(findLoginCaptchaChallenge(codedError("密码错误", 5010100))).toBeNull();
+
+    const failure = toAuthFailure(codedError("图形验证码错误", 5015050), "登录失败");
+    expect(failure.code).toBe(5015050);
+    expect(failure.captchaChallenge).toBe("invalid");
   });
 });

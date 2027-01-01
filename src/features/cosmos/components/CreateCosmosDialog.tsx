@@ -219,14 +219,16 @@ export function CreateCosmosDialog({ open, onClose, onCreated }: CreateCosmosDia
 
     setUploadingAvatar(true);
     try {
-      const up = await client.attachment.uploadFile(file, {
-        scene: "community_avatar",
+      const up = await client.attachment.uploadCommunityAvatar(file, {
         fileName: file.name,
         mimeType: file.type,
       });
       const url =
         up.url || up.previewUrl || (await client.attachment.getPreviewUrl(up.attachmentId));
-      if (url) setAvatarUrl(url);
+      if (!url) {
+        throw new Error("未获取到有效的社群头像地址");
+      }
+      setAvatarUrl(url);
     } catch (err) {
       setLocalAvatarPreview("");
       setAvatarUrl("");

@@ -179,11 +179,12 @@ export function VoiceRoomProvider({ children }: { children: ReactNode }) {
   }, [joinedRoom?.channelId, fetchRoster]);
 
   // 全局监听管理员强制闭麦推送 voice:muteOthers（即使已切去其他页面也生效）
+  const currentUserId = user?.userId ?? "";
   useEffect(() => {
-    if (!client || !user) return;
+    if (!client || !currentUserId) return;
     const handler = (evt: { channelId: string; userId: string; muted: boolean }) => {
       if (evt.channelId !== joinedRoomRef.current?.channelId) return;
-      if (evt.userId === user.userId && evt.muted) {
+      if (evt.userId === currentUserId && evt.muted) {
         setPublishing(false);
         void vendorRoomRef.current?.setPublishing(false).catch(() => {});
         setToast("管理员已将你的麦克风静音");
@@ -193,7 +194,7 @@ export function VoiceRoomProvider({ children }: { children: ReactNode }) {
     return () => {
       client.cmch.off("voice:muteOthers", handler);
     };
-  }, [client, user, setToast]);
+  }, [client, currentUserId, setToast]);
 
   const leaveRoom = useCallback(async () => {
     joinEpochRef.current += 1;

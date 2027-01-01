@@ -11,6 +11,16 @@ export interface BeforeInstallPromptEvent extends Event {
 export const pwaInstallPromptAtom = atom<BeforeInstallPromptEvent | null>(null);
 export const pwaIsStandaloneAtom = atom<boolean>(false);
 
+/** 把 SW 注册与首次预缓存推迟到首屏空闲之后，避免和登录首屏 SDK 资源争抢带宽 */
+function scheduleIdle(task: () => void): () => void {
+  if (typeof window.requestIdleCallback === "function") {
+    const id = window.requestIdleCallback(task, { timeout: 4000 });
+    return () => window.cancelIdleCallback(id);
+  }
+  const id = window.setTimeout(task, 2500);
+  return () => window.clearTimeout(id);
+}
+
 export function PwaBootstrap() {
   const setPrompt = useSetAtom(pwaInstallPromptAtom);
   const setStandalone = useSetAtom(pwaIsStandaloneAtom);
@@ -23,10 +33,23 @@ export function PwaBootstrap() {
       Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
     setStandalone(standalone);
 
+    let cancelSwSchedule: (() => void) | null = null;
     if ("serviceWorker" in navigator) {
-      void navigator.serviceWorker.register("/sw.js").catch(() => {
-        /* 非 HTTPS 远端或浏览器禁用 SW 时静默降级 */
-      });
+      const register = () => {
+        void navigator.serviceWorker.register("/sw.js").catch(() => {
+          /* 非 HTTPS 远端或浏览器禁用 SW 时静默降级 */
+        });
+      };
+      if (document.readyState === "complete") {
+        cancelSwSchedule = scheduleIdle(register);
+      } else {
+        const onLoad = () => {
+          window.removeEventListener("load", onLoad);
+          cancelSwSchedule = scheduleIdle(register);
+        };
+        window.addEventListener("load", onLoad, { once: true });
+        cancelSwSchedule = () => window.removeEventListener("load", onLoad);
+      }
     }
 
     const onBeforeInstall = (e: Event) => {
@@ -64,6 +87,7 @@ export function PwaBootstrap() {
     window.addEventListener("beforeinstallprompt", onBeforeInstall);
     window.addEventListener("appinstalled", onAppInstalled);
     return () => {
+      cancelSwSchedule?.();
       document.removeEventListener("WeixinJSBridgeReady", lockWeChatFontSize, false);
       window.removeEventListener("beforeinstallprompt", onBeforeInstall);
       window.removeEventListener("appinstalled", onAppInstalled);

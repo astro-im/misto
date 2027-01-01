@@ -99,8 +99,7 @@ export function ReportDialog({
     try {
       const uploaded: string[] = [];
       for (const file of files.slice(0, remain)) {
-        const up = await client.attachment.uploadFile(file, {
-          scene: "complaint_evidence",
+        const up = await client.attachment.uploadComplaintImage(file, {
           fileName: file.name,
           mimeType: file.type,
         });

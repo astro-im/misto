@@ -1044,8 +1044,7 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                         if (!file || !client) return;
                         setUploadingMedia("banner");
                         try {
-                          const up = await client.attachment.uploadFile(file, {
-                            scene: "community_banner",
+                          const up = await client.attachment.uploadCommunityCover(file, {
                             fileName: file.name,
                             mimeType: file.type,
                           });
@@ -1053,6 +1052,9 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                             up.url ||
                             up.previewUrl ||
                             (await client.attachment.getPreviewUrl(up.attachmentId));
+                          if (!url) {
+                            throw new Error("未获取到有效的社群封面地址");
+                          }
                           await client.cmty.update(currentCosmos.key, { banner: url });
                           setCosmosList((prev) =>
                             prev.map((c) =>
@@ -1138,8 +1140,7 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                           if (!file || !client) return;
                           setUploadingMedia("avatar");
                           try {
-                            const up = await client.attachment.uploadFile(file, {
-                              scene: "community_avatar",
+                            const up = await client.attachment.uploadCommunityAvatar(file, {
                               fileName: file.name,
                               mimeType: file.type,
                             });
@@ -1147,6 +1148,9 @@ export function CosmosManageModal({ open, initialTab = "general", onClose }: Cos
                               up.url ||
                               up.previewUrl ||
                               (await client.attachment.getPreviewUrl(up.attachmentId));
+                            if (!url) {
+                              throw new Error("未获取到有效的社群头像地址");
+                            }
                             await client.cmty.update(currentCosmos.key, { avatar: url });
                             setCosmosList((prev) =>
                               prev.map((c) =>

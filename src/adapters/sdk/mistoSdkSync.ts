@@ -925,6 +925,9 @@ export async function syncAllCommunityArticles(
 /** 挂载在 MistoShell 中：登录后自动全量拉取真实后端数据，并监听实时消息与通话推送。 */
 export function useMistoSdkSync() {
   const { client, user } = useMistoSdk();
+  const currentUserId = user?.userId ?? "";
+  const userRef = useRef(user);
+  userRef.current = user;
   const notif = useAtomValue(notifPrefsAtom);
   const locale = useAtomValue(localeAtom);
   const [spaceTab, setSpaceTab] = useAtom(activeSpaceTabAtom);
@@ -989,7 +992,7 @@ export function useMistoSdkSync() {
 
   // 1. 登录就绪后同步宇宙列表、私聊会话、联系人、好友申请、黑名单与用户资料；退出时清空所有状态
   useEffect(() => {
-    if (!client || !user) {
+    if (!client || !currentUserId) {
       setCosmosList([]);
       setActiveCosmosKey("");
       setGroups([]);
@@ -1003,7 +1006,7 @@ export function useMistoSdkSync() {
       setDmPeers([]);
       setFriendRequests([]);
       setBlockedUsers([]);
-      setProfile({ name: "", bio: "" });
+      setProfile({ name: "", bio: "", avatar: "", sex: 0, region: "" });
       setActiveCall(null);
       setIncomingAlerts([]);
       setSystemNotifs([]);
@@ -1018,10 +1021,17 @@ export function useMistoSdkSync() {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     cosmosSyncedRef.current = false;
     setSyncing(true);
-    setProfile({ name: user.nickname || user.userId, bio: "奇点成员" });
+    const snapshotUser = userRef.current;
+    setProfile({
+      name: snapshotUser?.nickname || currentUserId,
+      bio: snapshotUser?.signature ?? "",
+      avatar: snapshotUser?.avatar ?? "",
+      sex: typeof snapshotUser?.sex === "number" ? snapshotUser.sex : 0,
+      region: snapshotUser?.region ?? "",
+    });
 
     const initialDeepLink = pendingDeepLinkCosmosRef.current || readCosmosQueryFromLocation();
-    const initialPersisted = readLastShellView(user.userId);
+    const initialPersisted = readLastShellView(currentUserId);
     if (!initialDeepLink) {
       // 首屏网络异常需要降级释放骨架图时，先行对齐上次停留的主页/社群壳态（无记录默认主页；此时尚未开启回写，不会污染存储）
       setHubOpen(initialPersisted ? initialPersisted.hubOpen : true);
@@ -1030,7 +1040,7 @@ export function useMistoSdkSync() {
     const applyCosmosResult = (cosmos: CosmosItem[]) => {
       cosmosSyncedRef.current = true;
       const deepLinkKey = pendingDeepLinkCosmosRef.current || readCosmosQueryFromLocation();
-      const persisted = readLastShellView(user.userId);
+      const persisted = readLastShellView(currentUserId);
       const resolved = resolveInitialShellView({
         cosmos,
         persisted,
@@ -1046,8 +1056,8 @@ export function useMistoSdkSync() {
       if (deepLinkKey) {
         setPendingDeepLinkCosmos("");
       }
-      setCosmosViewHydratedUser(user.userId);
-      setCosmosInitialAttemptUser(user.userId);
+      setCosmosViewHydratedUser(currentUserId);
+      setCosmosInitialAttemptUser(currentUserId);
     };
 
     const scheduleCosmosRecovery = (attempt: number) => {
@@ -1089,7 +1099,7 @@ export function useMistoSdkSync() {
       .finally(() => {
         if (!cancelled) {
           setSyncing(false);
-          setCosmosInitialAttemptUser(user.userId);
+          setCosmosInitialAttemptUser(currentUserId);
         }
       });
 
@@ -1135,7 +1145,7 @@ export function useMistoSdkSync() {
     };
   }, [
     client,
-    user,
+    currentUserId,
     setActiveChannelId,
     setActiveCosmosKey,
     setBlockedUsers,
@@ -1155,19 +1165,19 @@ export function useMistoSdkSync() {
 
   // 社群列表水合完成后，实时持久化用户当前停留位置（主页 / 社群 / 页签 / 频道），刷新后精准还原
   useEffect(() => {
-    if (!user?.userId || cosmosViewHydratedUser !== user.userId) return;
+    if (!currentUserId || cosmosViewHydratedUser !== currentUserId) return;
     if (coldStart) {
-      clearLastShellView(user.userId);
+      clearLastShellView(currentUserId);
       return;
     }
-    writeLastShellView(user.userId, {
+    writeLastShellView(currentUserId, {
       hubOpen,
       cosmosKey: activeCosmosKey,
       spaceTab,
       channelId: activeChannelId,
     });
   }, [
-    user?.userId,
+    currentUserId,
     cosmosViewHydratedUser,
     coldStart,
     hubOpen,
@@ -1176,9 +1186,71 @@ export function useMistoSdkSync() {
     activeChannelId,
   ]);
 
+  // 1b. 当前用户资料变更（本地编辑、远端 profileChanged 推送或首屏 getProfile 回填）即时同步到全站缓存与展示
+  useEffect(() => {
+    if (!currentUserId) return;
+    const trimmedName = user?.nickname?.trim() || "";
+    const trimmedAvatar = user?.avatar?.trim() || "";
+    setProfile((prev) => ({
+      name: trimmedName || prev.name || currentUserId,
+      bio: user?.signature !== undefined ? user.signature : prev.bio,
+      avatar: user?.avatar !== undefined ? trimmedAvatar : prev.avatar,
+      sex: typeof user?.sex === "number" ? user.sex : prev.sex,
+      region: user?.region !== undefined ? user.region : prev.region,
+    }));
+    if (!trimmedName && user?.avatar === undefined) return;
+    setMembers((prev) =>
+      prev.map((m) => {
+        if (!isSelfUserId(m.id, currentUserId)) return m;
+        const displayName = trimmedName || m.name;
+        return {
+          ...m,
+          name: displayName,
+          avatar: Array.from(displayName)[0] || m.avatar,
+          avatarUrl: user?.avatar !== undefined ? trimmedAvatar || undefined : m.avatarUrl,
+        };
+      }),
+    );
+    const patchSelfMsg = (m: ChannelMessage): ChannelMessage => {
+      if (!isSelfUserId(m.authorId, currentUserId)) return m;
+      const displayName = trimmedName || m.author;
+      return {
+        ...m,
+        author: displayName,
+        avatar: Array.from(displayName)[0] || m.avatar,
+        avatarUrl: user?.avatar !== undefined ? trimmedAvatar || undefined : m.avatarUrl,
+      };
+    };
+    setChannelMessages((prev) => prev.map(patchSelfMsg));
+    for (const [chKey, snap] of channelMsgCache.entries()) {
+      if (snap.messages.some((m) => isSelfUserId(m.authorId, currentUserId))) {
+        channelMsgCache.set(chKey, {
+          ...snap,
+          messages: snap.messages.map(patchSelfMsg),
+        });
+      }
+    }
+    if (trimmedName) {
+      setForumPosts((prev) =>
+        prev.map((p) => (isSelfUserId(p.authorId, currentUserId) ? { ...p, author: trimmedName } : p)),
+      );
+    }
+  }, [
+    currentUserId,
+    user?.nickname,
+    user?.avatar,
+    user?.signature,
+    user?.sex,
+    user?.region,
+    setProfile,
+    setMembers,
+    setChannelMessages,
+    setForumPosts,
+  ]);
+
   // 2. 切换社群时立即清空上一社群频道消息缓存，再同步新社群分组、频道、私有授权、成员、角色、入群申请与干货帖
   useEffect(() => {
-    if (!client || !user || !activeCosmosKey) return;
+    if (!client || !currentUserId || !activeCosmosKey) return;
     let cancelled = false;
     let presenceRecalibrateTimer: ReturnType<typeof setTimeout> | null = null;
     setChannelMessages([]);
@@ -1215,7 +1287,7 @@ export function useMistoSdkSync() {
             sortBy: "onlineFirst",
           }),
           client.cmty.listRoles(activeCosmosKey),
-          client.cmty.getRoles(activeCosmosKey, user.userId),
+          client.cmty.getRoles(activeCosmosKey, currentUserId),
           client.cmty.listJoins(activeCosmosKey, { page: 1, pageSize: 20 }),
         ]);
         if (cancelled) return;
@@ -1329,14 +1401,14 @@ export function useMistoSdkSync() {
         const fallbackGroupId = mappedGroups[0]?.id ?? "";
         setGroups(mappedGroups);
 
-        const storedUnread = readChannelUnreadMap(user.userId);
+        const storedUnread = readChannelUnreadMap(currentUserId);
         const serverUnreadMap = new Map<string, number>();
         if (channelUnreadsRes.status === "fulfilled" && Array.isArray(channelUnreadsRes.value)) {
           for (const item of channelUnreadsRes.value) {
             if (item?.channelId) {
               const count = Math.max(0, Number(item.unreadCount ?? 0));
               serverUnreadMap.set(item.channelId, count);
-              updateStoredChannelUnread(user.userId, item.channelId, count);
+              updateStoredChannelUnread(currentUserId, item.channelId, count);
             }
           }
         }
@@ -1468,7 +1540,7 @@ export function useMistoSdkSync() {
         let meMemberRoleEnum: number | undefined;
         if (membersRes.status === "fulfilled") {
           const meInMembers = (membersRes.value.members ?? []).find(
-            (m) => m.userId === user.userId,
+            (m) => m.userId === currentUserId,
           );
           if (meInMembers) {
             meMemberRoleEnum = meInMembers.role;
@@ -1482,7 +1554,7 @@ export function useMistoSdkSync() {
         }
         const resolvedRoles = myRoleCodes.map((c) => mapRoleCode(c));
         if (
-          (ownerId && ownerId === user.userId) ||
+          (ownerId && ownerId === currentUserId) ||
           meMemberRoleEnum === 2 ||
           resolvedRoles.includes("owner")
         ) {
@@ -1547,7 +1619,7 @@ export function useMistoSdkSync() {
         // 首次 onlineCount 可能读到落库前的 0；此处仅在首读为 0 时做一次 5.3s 单次延迟边界复核（零轮询）。
         const meOnlineInSnapshot =
           membersRes.status === "fulfilled" &&
-          (membersRes.value.members ?? []).some((m) => m.userId === user.userId && m.isOnline);
+          (membersRes.value.members ?? []).some((m) => m.userId === currentUserId && m.isOnline);
         if ((realOnline === undefined || realOnline === 0) && !meOnlineInSnapshot) {
           const targetKey = activeCosmosKey;
           presenceRecalibrateTimer = setTimeout(() => {
@@ -1584,7 +1656,7 @@ export function useMistoSdkSync() {
     };
   }, [
     client,
-    user,
+    currentUserId,
     activeCosmosKey,
     setActiveChannelId,
     setChannels,
@@ -1602,11 +1674,11 @@ export function useMistoSdkSync() {
 
   // 进入“频道”标签页查看当前频道时，清空该频道本地未读红点并持久化
   useEffect(() => {
-    if (!user || !activeChannelId || spaceTab !== "channel") return;
+    if (!currentUserId || !activeChannelId || spaceTab !== "channel") return;
     const isVoice = channelsRef.current.some(
       (ch) => ch.id === activeChannelId && ch.channelType === "voice",
     );
-    updateStoredChannelUnread(user.userId, activeChannelId, 0);
+    updateStoredChannelUnread(currentUserId, activeChannelId, 0);
     setChannels((prev) =>
       prev.map((ch) => (ch.id === activeChannelId && ch.unread ? { ...ch, unread: 0 } : ch)),
     );
@@ -1615,7 +1687,7 @@ export function useMistoSdkSync() {
         loadedChannelIdRef.current === activeChannelId ? latestChannelSeqRef.current : 0;
       void client.cmch.markRead(activeChannelId, seq > 0 ? seq : undefined).catch(() => {});
     }
-  }, [client, user, activeChannelId, spaceTab, setChannels]);
+  }, [client, currentUserId, activeChannelId, spaceTab, setChannels]);
 
   // 仅当 channelMessages 确实属于当前 activeChannelId 时，才同步写入内存缓存，杜绝跨频道缓存污染
   useEffect(() => {
@@ -1631,12 +1703,12 @@ export function useMistoSdkSync() {
 
   // 3. 切换频道时优先 0ms 命中本地缓存，再并行 enterChannel + 增量 pull/首屏 getHistory，最后异步补齐头像昵称
   useEffect(() => {
-    if (!client || !user || !activeChannelId) return;
+    if (!client || !currentUserId || !activeChannelId) return;
     let cancelled = false;
     const cached = channelMsgCache.get(activeChannelId);
 
     if (spaceTabRef.current === "channel") {
-      updateStoredChannelUnread(user.userId, activeChannelId, 0);
+      updateStoredChannelUnread(currentUserId, activeChannelId, 0);
       setChannels((prev) =>
         prev.map((ch) => (ch.id === activeChannelId && ch.unread ? { ...ch, unread: 0 } : ch)),
       );
@@ -1672,7 +1744,7 @@ export function useMistoSdkSync() {
       setChannelHasMore(cached.hasMore);
       void client.cmch.enterChannel(activeChannelId).catch(() => {});
       if (cached.maxSeq > 0) {
-        void pullChannelUpdates(client, activeChannelId, cached.maxSeq, user.userId)
+        void pullChannelUpdates(client, activeChannelId, cached.maxSeq, currentUserId)
           .then(({ messages: pulled, maxSeq, missingProfileIds }) => {
             if (cancelled) return;
             if (maxSeq > latestChannelSeqRef.current) {
@@ -1719,7 +1791,7 @@ export function useMistoSdkSync() {
         const { messages, hasMore, missingProfileIds } = await syncChannelHistory(
           client,
           activeChannelId,
-          user.userId,
+          currentUserId,
         );
         if (!cancelled) {
           const maxSeq = messages.reduce((acc, m) => Math.max(acc, m.seq ?? 0), 0);
@@ -1748,7 +1820,7 @@ export function useMistoSdkSync() {
     };
   }, [
     client,
-    user,
+    currentUserId,
     activeChannelId,
     setChannelMessages,
     setChannelMessagesOwnerId,
@@ -1758,7 +1830,7 @@ export function useMistoSdkSync() {
 
     // 4. 实时推送监听：社群频道增量推送（channel:unread + pull）、1v1 私聊消息、站内通知、1v1 RTC 来电
   useEffect(() => {
-    if (!client || !user) return;
+    if (!client || !currentUserId) return;
     let disposed = false;
     let pulling = false;
     let pendingPull = false;
@@ -1853,7 +1925,7 @@ export function useMistoSdkSync() {
           client,
           currentChannelId,
           latestChannelSeqRef.current,
-          user.userId,
+          currentUserId,
         );
         if (disposed || activeChannelIdRef.current !== currentChannelId) return;
         if (maxSeq > latestChannelSeqRef.current) {
@@ -1876,7 +1948,7 @@ export function useMistoSdkSync() {
               if (dupById || dupBySeq) continue;
               if (
                 m.authorId &&
-                !isSelfUserId(m.authorId, user.userId, client.user.getCurrentUser()?.userId) &&
+                !isSelfUserId(m.authorId, currentUserId, client.user.getCurrentUser()?.userId) &&
                 !isKnownSelfMessageId(m.serverMsgId) &&
                 !isKnownSelfMessageId(m.id) &&
                 !m.recalled
@@ -1932,9 +2004,9 @@ export function useMistoSdkSync() {
           return { ...ch, unread: nextVal };
         }),
       );
-      const stored = readChannelUnreadMap(user.userId);
+      const stored = readChannelUnreadMap(currentUserId);
       const merged = Math.max(nextVal, (stored[chId] ?? 0) + 1, minCount ?? 0);
-      updateStoredChannelUnread(user.userId, chId, merged);
+      updateStoredChannelUnread(currentUserId, chId, merged);
     };
 
     const onChannelUnread = (event: {
@@ -1946,7 +2018,7 @@ export function useMistoSdkSync() {
       if (!chId) return;
       // 服务端推回 unreadCount === 0 表示已读清空，不弹提示音也不累加未读
       if (typeof event.unreadCount === "number" && event.unreadCount <= 0) {
-        updateStoredChannelUnread(user.userId, chId, 0);
+        updateStoredChannelUnread(currentUserId, chId, 0);
         setChannels((prev) =>
           prev.map((ch) => (ch.id === chId && ch.unread ? { ...ch, unread: 0 } : ch)),
         );
@@ -1986,7 +2058,7 @@ export function useMistoSdkSync() {
       const chId = event?.channelId;
       if (!chId) return;
       const nextUnread = Math.max(0, Number(event.unreadCount ?? 0));
-      updateStoredChannelUnread(user.userId, chId, nextUnread);
+      updateStoredChannelUnread(currentUserId, chId, nextUnread);
       setChannels((prev) =>
         prev.map((ch) => (ch.id === chId && ch.unread !== nextUnread ? { ...ch, unread: nextUnread } : ch)),
       );
@@ -2169,7 +2241,7 @@ export function useMistoSdkSync() {
           prev.map((p) => (p.authorId === cleanId ? { ...p, author: trimmedName } : p)),
         );
       }
-      if (isSelfUserId(cleanId, user.userId)) {
+      if (isSelfUserId(cleanId, currentUserId)) {
         setProfile((prev) => ({
           ...prev,
           name: trimmedName || prev.name,
@@ -2181,7 +2253,7 @@ export function useMistoSdkSync() {
       const uid = event?.userId?.trim();
       if (!uid) return;
       applyUserProfileUpdate(uid, event.profile?.nickname, event.profile?.avatar);
-      if (isSelfUserId(uid, user.userId) && typeof event.profile?.signature === "string") {
+      if (isSelfUserId(uid, currentUserId) && typeof event.profile?.signature === "string") {
         setProfile((prev) => ({ ...prev, bio: event.profile.signature ?? prev.bio }));
       }
     });
@@ -2349,7 +2421,7 @@ export function useMistoSdkSync() {
               cosmosSyncedRef.current = true;
               const deepLinkKey =
                 pendingDeepLinkCosmosRef.current || readCosmosQueryFromLocation();
-              const persisted = readLastShellView(user.userId);
+              const persisted = readLastShellView(currentUserId);
               const resolved = resolveInitialShellView({
                 cosmos,
                 persisted,
@@ -2365,7 +2437,7 @@ export function useMistoSdkSync() {
               if (deepLinkKey) {
                 setPendingDeepLinkCosmos("");
               }
-              setCosmosViewHydratedUser(user.userId);
+              setCosmosViewHydratedUser(currentUserId);
             })
             .catch(() => {});
         }
@@ -2404,7 +2476,7 @@ export function useMistoSdkSync() {
       if (!targetChannelId) return;
 
       const isMe =
-        isSelfUserId(senderId, user.userId, client.user.getCurrentUser()?.userId) ||
+        isSelfUserId(senderId, currentUserId, client.user.getCurrentUser()?.userId) ||
         isKnownSelfMessageId(msg.serverMsgId) ||
         isKnownSelfMessageId(msg.clientMsgId);
       const id =
@@ -2423,7 +2495,9 @@ export function useMistoSdkSync() {
       const author =
         msg.nick?.trim() ||
         cached?.nickname?.trim() ||
-        (isMe ? user.nickname : senderId);
+        (isMe
+          ? userRef.current?.nickname || client.user.getCurrentUser()?.nickname || currentUserId
+          : senderId);
 
       if (targetChannelId === activeChannelIdRef.current) {
         const seq = Number(msg.conversationSeq || 0);
@@ -2490,7 +2564,7 @@ export function useMistoSdkSync() {
             (typeof document === "undefined" || (!document.hidden && document.hasFocus()));
           if (isViewingActiveChannel) {
             void client.cmch.markRead(targetChannelId, seq).catch(() => {});
-            updateStoredChannelUnread(user.userId, targetChannelId, 0);
+            updateStoredChannelUnread(currentUserId, targetChannelId, 0);
             setChannels((prev) =>
               prev.map((c) => (c.id === targetChannelId && c.unread ? { ...c, unread: 0 } : c)),
             );
@@ -2583,7 +2657,7 @@ export function useMistoSdkSync() {
       const text = extractPayloadText(msg.payload);
       const time = formatShortTime(msg.sendTime);
       const isMe =
-        isSelfUserId(senderId, user.userId, client.user.getCurrentUser()?.userId) ||
+        isSelfUserId(senderId, currentUserId, client.user.getCurrentUser()?.userId) ||
         isKnownSelfMessageId(msg.serverMsgId) ||
         isKnownSelfMessageId(msg.clientMsgId);
       // 实时频道图片同样是标准 IMAGE 消息，首帧就带上原图/缩略图与加密元数据，避免等历史重拉才显示。
@@ -2597,7 +2671,11 @@ export function useMistoSdkSync() {
         setChannelMessages((prev) => {
           const id = msg.serverMsgId || msg.clientMsgId || `live_${Date.now()}`;
           if (prev.some((m) => m.id === id)) return prev;
-          const author = msg.nick || (isMe ? user.nickname : senderId);
+          const author =
+            msg.nick ||
+            (isMe
+              ? userRef.current?.nickname || client.user.getCurrentUser()?.nickname || currentUserId
+              : senderId);
           return [
             ...prev,
             {
@@ -2622,7 +2700,7 @@ export function useMistoSdkSync() {
       } else if (!isMe || parseCallRecord(msg.payload)) {
         const callRecord = msg.recalled ? null : parseCallRecord(msg.payload);
         // 服务端生成的通话记录可能记在主叫名下：主叫本机也要把记录落到对端会话里。
-        const peerId = isMe ? (msg.to && msg.to !== user.userId ? msg.to : "") : senderId;
+        const peerId = isMe ? (msg.to && msg.to !== currentUserId ? msg.to : "") : senderId;
         if (!peerId) return;
         const isViewingThisDm =
           drawerRef.current === "messages" &&
@@ -2800,7 +2878,7 @@ export function useMistoSdkSync() {
     const unsubRtc = client.listen("RTC", "s_call", (envelope) => {
       const call = envelope?.payload;
       if (!call) return;
-      const transition = applyCallPush(activeCallRef.current, call, user.userId, (peerId) =>
+      const transition = applyCallPush(activeCallRef.current, call, currentUserId, (peerId) =>
         dmPeersRef.current.find((peer) => peer.id === peerId)?.name || peerId,
       );
       if (transition.action === "ignore") return;
@@ -2826,7 +2904,7 @@ export function useMistoSdkSync() {
       .pending()
       .then((calls) => {
         if (disposed || calls.length === 0) return;
-        const restored = pickPendingCall(calls, user.userId, (peerId) =>
+        const restored = pickPendingCall(calls, currentUserId, (peerId) =>
           dmPeersRef.current.find((peer) => peer.id === peerId)?.name ||
           client.user.getCachedProfile(peerId)?.nickname?.trim() ||
           peerId,
@@ -2863,7 +2941,7 @@ export function useMistoSdkSync() {
     };
   }, [
     client,
-    user,
+    currentUserId,
     setActiveCall,
     setActiveChannelId,
     setActiveCosmosKey,

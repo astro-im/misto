@@ -7,6 +7,7 @@ const STATIC_CACHE = "misto-pwa-v4";
 const MEDIA_CACHE = "misto-media-v1";
 const MAX_MEDIA_ENTRIES = 200;
 
+// 仅预缓存图标与清单；音效首次播放时由 isStaticAsset 分支按需 Cache-First 缓存
 const PRECACHE_URLS = [
   "/manifest.webmanifest?v=4",
   "/favicon.ico?v=4",
@@ -14,9 +15,6 @@ const PRECACHE_URLS = [
   "/icons/icon-192.png?v=4",
   "/icons/icon-512.png?v=4",
   "/icons/apple-touch-icon.png?v=4",
-  "/sounds/misto-dewdrop.wav",
-  "/sounds/misto-starlight.wav",
-  "/sounds/misto-marimba.wav",
 ];
 
 const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|avif|svg|ico|wav|mp3|ogg|m4a)$/i;
